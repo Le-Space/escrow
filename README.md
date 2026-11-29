@@ -40,7 +40,7 @@ now, no fee.
 
 A lock, as a client does it:
 
-1. Hold the budget in the confidential token already. Wrapping USDT into cUSDT, and unwrapping,
+1. Hold the budget in the confidential token already. Wrapping USDT into Test-cUSDT, and unwrapping,
    reveals the amount at that boundary, so do not wrap right before locking.
 2. `token.setOperator(escrow, now + 10 minutes)`. The escrow only ever pulls from `msg.sender`, so
    nobody else can spend this approval through it, but it should lapse soon anyway.
