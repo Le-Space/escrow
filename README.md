@@ -496,22 +496,33 @@ copy of mainnet. It needs no key, sends nothing to mainnet and costs nothing: Ha
 needs from a mainnet endpoint and runs every transaction in memory.
 
 ```bash
-MAINNET_RPC_URL=https://cloudflare-eth.com npm run fork:mainnet
+MAINNET_RPC_URL=https://ethereum-rpc.publicnode.com npm run fork:mainnet
 ```
 
-`MAINNET_RPC_URL` must serve state at the fork block, which rules out endpoints that keep only the
-latest blocks. On 2026-12-23 `https://cloudflare-eth.com` and `https://eth.drpc.org` did so without an
-account (drpc slowly); publicnode wanted a token for it, and 1rpc and Flashbots' endpoint refused it.
-`MAINNET_FORK_BLOCK` pins the block; without it the run forks the latest one. The npm script compiles
+`MAINNET_RPC_URL` must serve state at the fork block for as long as the run takes. Without
+`MAINNET_FORK_BLOCK` the run forks a recent block, about 30 behind the latest one; on 2026-12-23
+`https://ethereum-rpc.publicnode.com` served that without an account. A pinned older block needs an
+endpoint that keeps old state: publicnode wanted a token for it, and 1rpc and Flashbots' endpoint
+refused it. `https://cloudflare-eth.com` served old blocks without an account, but answered the same
+past block differently on repeated calls (an account's nonce at block 26692269: 858, 858, 838, 858), so
+a fork read through it may mix state from different sources. The npm script compiles
 first and then runs with `--no-compile`, because the FHEVM plugin's compile hooks expect chain id 31337,
 and the fork keeps mainnet's chain id 1 so that `ZamaEthereumConfig` points the escrow at Zama's host
 contracts on mainnet.
 
-The run gives Hardhat's first test account 150 USDC by writing its balance into USDC's storage on the
-fork, wraps it into cUSDC, deploys the escrow, makes it an operator, locks the whole cUSDC balance as an
-existing handle without a proof, releases it, locks again and refunds after the deadline, with a refund
-before the deadline refused in between. After each lock it asks Zama's ACL who may use the locked
-amount.
+The run gives a fresh address 150 USDC by writing its balance into USDC's storage on the fork, wraps
+it into cUSDC, deploys the escrow, makes it an operator, locks the whole cUSDC balance as an existing
+handle without a proof, releases it, locks again and refunds after the deadline, with a refund before
+the deadline refused in between. After each lock it asks Zama's ACL who may use the locked amount.
+Every account in the run is a fresh address that the fork impersonates, so nothing is signed and no
+account brings state from mainnet. Hardhat's well-known test accounts have public keys: anyone can send
+them tokens on mainnet, and a fork inherits what they hold (on 2026-12-23 the first four held
+neither USDC nor cUSDC).
+
+The blocks mined on the fork have no base fee (`initialBaseFeePerGas: 0` in `hardhat.config.ts`).
+Without that, the first of them now and then demanded more than Hardhat's own fee estimate offered, and
+the run's first transaction was refused, which the FHEVM plugin reports only as "Fhevm assertion failed". Gas used
+does not depend on the base fee.
 
 What it shows: the escrow, compiled as it would be deployed, works with the cUSDC implementation and
 the ACL and executor as they are deployed on mainnet. The token takes the escrow's empty-proof transfers
@@ -525,8 +536,10 @@ network. Nor can the run lock a freshly encrypted amount: an input proof comes f
 
 ### Run of 2026-12-23
 
-Mainnet block 26692589, Hardhat 2.28.6 with its default hardfork, Osaka, the one mainnet runs. Gas
-includes the token's share; a hardfork that reprices gas changes these figures.
+Mainnet block 26693405, read through publicnode, Hardhat 2.28.6 with its default hardfork, Osaka, the
+one mainnet runs. Gas includes the token's share; a hardfork that reprices gas changes these figures.
+Earlier runs the same day, through cloudflare-eth.com on blocks 26692589 (with Hardhat's test accounts)
+and 26693251, gave the same results, the gas of each lock within 30 of the figures below.
 
 | Step | Result | Gas |
 | --- | --- | ---: |
@@ -534,10 +547,10 @@ includes the token's share; a hardfork that reprices gas changes these figures.
 | wrap 100 USDC into cUSDC (after `approve`, 55,558) | ok | 392,150 |
 | deploy the escrow for cUSDC | ok | 965,224 |
 | `setOperator(escrow, now + 1 h)` | ok | 51,129 |
-| lock the balance without a proof (after `ACL.allow(balance, escrow)`, 58,400) | ok | 549,278 |
+| lock the balance without a proof (after `ACL.allow(balance, escrow)`, 58,400) | ok | 549,290 |
 | release to the beneficiary | ok | 439,198 |
 | wrap 50 more USDC | ok | 366,761 |
-| lock the balance without a proof, deadline in one day | ok | 523,877 |
+| lock the balance without a proof, deadline in one day | ok | 523,889 |
 | refund before the deadline is refused (`DeadlineNotReached`) | ok | |
 | refund after the deadline | ok | 413,437 |
 | lock a freshly encrypted amount | skipped | |
