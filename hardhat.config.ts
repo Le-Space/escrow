@@ -7,7 +7,7 @@ import "@typechain/hardhat";
 import type { HardhatUserConfig } from "hardhat/config";
 
 // Only a Sepolia deployment reads these (see scripts/deploy-sepolia.ts and
-// .env.example), from contracts/.env, which git ignores, or from the shell,
+// .env.example), from .env in the repository root, which git ignores, or from the shell,
 // which wins. So whoever holds the deployer key can put it in that file and
 // someone else can start the deployment without ever seeing it. Tests run on
 // the in-process Hardhat network in FHEVM mock mode and need none of them.

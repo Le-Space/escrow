@@ -1,7 +1,7 @@
 /**
  * Deploys ConfidentialTodoEscrow to Sepolia.
  *
- * Put these in contracts/.env (git ignores it; see .env.example) or export them in the shell:
+ * Put these in .env in the repository root (git ignores it; see .env.example) or export them in the shell:
  *
  *   SEPOLIA_RPC_URL=https://...        # any Sepolia JSON-RPC endpoint
  *   DEPLOYER_PRIVATE_KEY=0x...         # a throwaway key holding a little Sepolia ETH
