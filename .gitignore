@@ -1,3 +1,6 @@
+# Dependencies; in simple-todo the monorepo's own .gitignore covered this
+node_modules
+
 # Hardhat and the FHEVM plugin
 artifacts
 cache
