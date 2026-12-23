@@ -23,8 +23,10 @@ import {ERC165Checker} from "@openzeppelin/contracts/utils/introspection/ERC165C
  * `todoRef` by locking under it first. A `todoRef` is used once per creator: after a release or a
  * refund, locking again needs a new reference (a new salt).
  *
- * The token is fixed at deployment and must declare ERC-7984 through ERC-165. There is no owner,
- * no fee and no way to move a locked amount other than {release} and {refund}.
+ * The token is fixed at deployment and must declare ERC-7984 through ERC-165, in the interface of
+ * OpenZeppelin's confidential contracts 0.5 or 0.6. The escrow calls only its transfers that take an
+ * input proof, with an empty proof (see {_asInput}). There is no owner, no fee and no way to move a
+ * locked amount other than {release} and {refund}.
  */
 contract ConfidentialTodoEscrow is ZamaEthereumConfig {
     enum Status {
@@ -68,8 +70,17 @@ contract ConfidentialTodoEscrow is ZamaEthereumConfig {
     error EscrowClosed(address creator, bytes32 todoRef, Status status);
     error DeadlineNotReached(uint64 deadline);
 
+    /// @dev ERC-165 id of `IERC7984` as of OpenZeppelin's confidential contracts 0.6.0-rc.0, which drops the
+    /// transfers that take a bare handle and gives operators a limit. A token upgraded to it reports this id
+    /// and no longer the 0.5 one, `type(IERC7984).interfaceId` here (0x4958f2a4). The tests deploy the escrow
+    /// against a token of each version.
+    bytes4 private constant IERC7984_0_6_INTERFACE_ID = 0x2f40018a;
+
     constructor(IERC7984 token_, address auditor_) {
-        if (!ERC165Checker.supportsInterface(address(token_), type(IERC7984).interfaceId)) {
+        if (
+            !ERC165Checker.supportsInterface(address(token_), type(IERC7984).interfaceId) &&
+            !ERC165Checker.supportsInterface(address(token_), IERC7984_0_6_INTERFACE_ID)
+        ) {
             revert TokenNotERC7984(address(token_));
         }
         if (auditor_ == address(0)) revert ZeroAuditor();
@@ -122,7 +133,7 @@ contract ConfidentialTodoEscrow is ZamaEthereumConfig {
         // creator. The token needs its own (transient) permission to compute with the amount.
         euint64 requested = FHE.fromExternal(encAmount, inputProof);
         FHE.allowTransient(requested, address(token));
-        euint64 transferred = token.confidentialTransferFrom(msg.sender, address(this), requested);
+        euint64 transferred = token.confidentialTransferFrom(msg.sender, address(this), _asInput(requested), "");
 
         // The token already grants itself, the sender and the recipient access to what it returns,
         // but IERC7984 does not promise that; the escrow grants what it relies on itself.
@@ -186,6 +197,19 @@ contract ConfidentialTodoEscrow is ZamaEthereumConfig {
         // promise that, so the escrow grants one for this transaction. The escrow holds at least what
         // was locked, so the transfer moves all of it.
         FHE.allowTransient(amount, address(token));
-        token.confidentialTransfer(to, amount);
+        token.confidentialTransfer(to, _asInput(amount), "");
+    }
+
+    /**
+     * @dev The escrow calls only the token's transfers that take an input proof, and passes an empty
+     * proof: the token then takes the handle as it is, provided the escrow may use it
+     * (`FHE.fromExternal`). The transfers that take a bare handle are gone from OpenZeppelin's
+     * ERC-7984 after 0.5.3 (OpenZeppelin/openzeppelin-confidential-contracts#367, in 0.6.0-rc.0),
+     * and the token behind this escrow can be upgraded by its owner, while the escrow cannot. The
+     * proof-taking transfers are in both the old and the new interface, and the new one documents
+     * this use: an existing handle with an empty proof.
+     */
+    function _asInput(euint64 amount) private pure returns (externalEuint64) {
+        return externalEuint64.wrap(euint64.unwrap(amount));
     }
 }

@@ -14,11 +14,23 @@ import type { HardhatUserConfig } from "hardhat/config";
 const sepoliaRpcUrl = process.env.SEPOLIA_RPC_URL ?? "";
 const deployerPrivateKey = process.env.DEPLOYER_PRIVATE_KEY;
 
+// `npm run fork:mainnet` sets FORK=mainnet. The in-process network is then a copy of Ethereum mainnet,
+// read from MAINNET_RPC_URL; nothing is sent to mainnet and no key is needed. It keeps chain id 1,
+// because ZamaEthereumConfig picks the host contracts by chain id and the run must use the real ones.
+const forkMainnet = process.env.FORK === "mainnet";
+const mainnetRpcUrl = process.env.MAINNET_RPC_URL ?? "";
+if (forkMainnet && !mainnetRpcUrl) {
+  throw new Error("FORK=mainnet needs MAINNET_RPC_URL: a mainnet JSON-RPC endpoint that serves state at the fork block.");
+}
+const mainnetForkBlock = process.env.MAINNET_FORK_BLOCK ? Number(process.env.MAINNET_FORK_BLOCK) : undefined;
+
 const config: HardhatUserConfig = {
   defaultNetwork: "hardhat",
   networks: {
     // chainId 31337 is what ZamaEthereumConfig maps to the mock host contracts.
-    hardhat: { chainId: 31337 },
+    hardhat: forkMainnet
+      ? { chainId: 1, forking: { url: mainnetRpcUrl, blockNumber: mainnetForkBlock } }
+      : { chainId: 31337 },
     sepolia: {
       chainId: 11155111,
       url: sepoliaRpcUrl,

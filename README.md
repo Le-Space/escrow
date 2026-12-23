@@ -24,7 +24,9 @@ npm run typecheck
 The same three commands run on every pull request and on `main`
 ([`.github/workflows/contracts.yml`](.github/workflows/contracts.yml)), with no key and no secret.
 
-Deploying, verifying and smoke-testing on Sepolia: see the [Sepolia runbook](#sepolia-runbook).
+Deploying, verifying and smoke-testing on Sepolia: see the [Sepolia runbook](#sepolia-runbook). Running
+the escrow against the cUSDC deployed on Ethereum mainnet, on a local copy of mainnet with no key: see
+[Mainnet fork run](#mainnet-fork-run).
 
 ## The contract
 
@@ -33,7 +35,7 @@ it finds the FHEVM host contracts by chain id (Ethereum, Sepolia, local Hardhat)
 
 | Function | Who | What |
 | --- | --- | --- |
-| `constructor(IERC7984 token, address auditor)` | deployer | Reverts unless `token` declares ERC-7984 through ERC-165. Both are immutable. |
+| `constructor(IERC7984 token, address auditor)` | deployer | Reverts unless `token` declares ERC-7984 through ERC-165, in the interface of OpenZeppelin's confidential contracts 0.5 (`0x4958f2a4`) or 0.6 (`0x2f40018a`). Both are immutable. |
 | `lock(bytes32 todoRef, address beneficiary, externalEuint64 encAmount, bytes inputProof, uint64 deadline)` | creator | Pulls the amount from the caller with `confidentialTransferFrom` and stores the handle of what actually arrived. |
 | `release(bytes32 todoRef)` | creator | Sends the locked amount to the beneficiary with `confidentialTransfer`. Any time while locked. |
 | `refund(bytes32 todoRef)` | creator | Sends it back to the creator, from the first block after `deadline`. |
@@ -52,7 +54,9 @@ A lock, as a client does it:
 3. Encrypt the amount for the escrow and the creator, `createEncryptedInput(escrow, creator)`, and
    call `lock`. The escrow verifies the proof itself (`FHE.fromExternal`), grants the token a
    transient ACL allowance on the result and calls the token's `confidentialTransferFrom(from, to,
-   euint64)`. Forwarding the external handle and proof to the token instead fails: the token checks
+   externalEuint64, bytes)` with that handle and an empty proof (see
+   [Which token calls](#which-token-calls)). Forwarding the external handle and proof to the token
+   instead fails: the token checks
    the proof for (token, escrow), not for (escrow, creator). Encrypting for (token, escrow) to make
    that work drops the creator from the proof, so anyone could replay it. The tests show both.
 4. Decrypt the stored amount. An ERC-7984 transfer from a balance that is too low does not revert;
@@ -63,7 +67,35 @@ A lock, as a client does it:
 With an empty `inputProof`, `FHE.fromExternal` takes `encAmount` as an existing handle, provided the
 caller may use it; the escrow must be allowed on it too. In practice that lets a creator lock the
 amount of an earlier escrow again without re-encrypting it. Nobody can lock with a handle they have
-no access to.
+no access to. A creator can also lock their whole balance this way, once they have allowed the escrow
+on its handle (`ACL.allow(handle, escrow)`); the [mainnet fork run](#mainnet-fork-run) does exactly that.
+A zero handle without a proof locks an encrypted 0.
+
+### Which token calls
+
+ERC-7984 has had two kinds of transfer: one that takes an encrypted input and its proof, and one that
+takes a bare handle the caller may use. The escrow calls only the first kind, `confidentialTransferFrom(from,
+to, externalEuint64, bytes)` in `lock` and `confidentialTransfer(to, externalEuint64, bytes)` in
+`release` and `refund`, and passes the handle it holds with an empty proof. The token's own
+`FHE.fromExternal` then takes the handle as it is, provided the escrow may use it, and the escrow grants
+the token a transient allowance to compute with it, as before.
+
+The reason is the token's owner. OpenZeppelin removed the bare-handle transfers after 0.5.3
+([#367](https://github.com/OpenZeppelin/openzeppelin-confidential-contracts/pull/367), merged on
+2026-11-20, released in 0.6.0-rc.0 on 2026-12-22), and its new interface documents an existing handle
+with an empty proof as the way to move it. Mainnet's cUSDC is a proxy whose owner can replace the
+implementation, while this escrow cannot be upgraded: an escrow that called the bare-handle transfers
+would strand every running lock the day the token dropped them. The implementation behind cUSDC on
+2026-12-23 (`0x2ABad2203Eba104b52cf040cCcFA100Df15687F8`) has both kinds.
+
+The tests run the escrow against two tokens: OpenZeppelin's ERC-7984 wrapper 0.5.3, the interface of
+today's cUSDC, and 0.6.0-rc.0, which has no bare-handle transfers and gives each operator an encrypted
+spending limit (OpenZeppelin's [#445](https://github.com/OpenZeppelin/openzeppelin-confidential-contracts/pull/445)).
+Under 0.6.0-rc.0 a lock above the operator's limit moves an encrypted 0, like an underfunded one. The
+client's `setOperator` call is what changes there: it takes a limit and a proof, and the two-argument
+form is gone. A 0.6 token also reports a new ERC-165 id, `0x2f40018a` instead of `0x4958f2a4`, so the
+constructor accepts either; without that, a new escrow could not be deployed for a token upgraded to
+0.6. An escrow already deployed checks nothing after its constructor.
 
 ### `todoRef`
 
@@ -120,6 +152,7 @@ User operations bundled into one transaction (an ERC-4337 bundle, a batched call
 | `@fhevm/hardhat-plugin`, `@fhevm/mock-utils` | 0.4.2 |
 | `@fhevm/solidity` | 0.11.1 |
 | `@openzeppelin/confidential-contracts` | 0.5.3 |
+| `@openzeppelin/confidential-contracts-next` | 0.6.0-rc.0 (npm alias), for the tests' second token only |
 | `@openzeppelin/contracts` | 5.6.1 |
 | `@zama-fhe/relayer-sdk` | 0.4.1, the exact peer the plugin and `@fhevm/mock-utils` require |
 | `@zama-fhe/sdk` | 3.6.0 (on `@fhevm/sdk` 0.13.2), for the smoke test |
@@ -237,7 +270,12 @@ Copy what the deployment printed into this table, and the address into `DEFAULT_
 | Auditor | `0xd81Ad65eF9DdBC6Cf1A81FF2EF21B372EFBf4621`, the deployer's own address, for now. Another auditor means another deployment. |
 | Source | Verified on [Etherscan](https://sepolia.etherscan.io/address/0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429#code) and [Sourcify](https://repo.sourcify.dev/11155111/0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429), and shown as verified on [Blockscout](https://eth-sepolia.blockscout.com/address/0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429?tab=contract) (2026-09-16, see [Verify the source](#verify-the-source)) |
 
-Its runtime code matches this directory's build (solc 0.8.27) byte for byte outside the seven
+This deployment runs the contract as it was before the escrow moved to the token's transfers that take
+an input proof ([Which token calls](#which-token-calls)): it still calls the bare-handle transfers,
+which cUSDTMock has. Until it is redeployed, the comparison below holds for that earlier source, the
+contract as of commit `5619536` (2026-09-16), not for this directory's build.
+
+Its runtime code matched that build (solc 0.8.27) byte for byte outside the seven
 immutable slots, which hold the token (five) and the auditor (two). Sourcify reports `match` for
 creation and runtime code. `exact_match` is out of reach, because the build sets
 `bytecodeHash: "none"` and the bytecode therefore carries no metadata hash to compare. Blockscout
@@ -450,3 +488,61 @@ need a newer `@fhevm/solidity` and SDK:
   rotated, only answered with a new deployment.
 - A failed decryption on Sepolia is not necessarily this contract; see
   [Troubleshooting](#troubleshooting).
+
+## Mainnet fork run
+
+`scripts/fork-mainnet.ts` runs the escrow against the cUSDC deployed on Ethereum mainnet, on a local
+copy of mainnet. It needs no key, sends nothing to mainnet and costs nothing: Hardhat reads the state it
+needs from a mainnet endpoint and runs every transaction in memory.
+
+```bash
+MAINNET_RPC_URL=https://cloudflare-eth.com npm run fork:mainnet
+```
+
+`MAINNET_RPC_URL` must serve state at the fork block, which rules out endpoints that keep only the
+latest blocks. On 2026-12-23 `https://cloudflare-eth.com` and `https://eth.drpc.org` did so without an
+account (drpc slowly); publicnode wanted a token for it, and 1rpc and Flashbots' endpoint refused it.
+`MAINNET_FORK_BLOCK` pins the block; without it the run forks the latest one. The npm script compiles
+first and then runs with `--no-compile`, because the FHEVM plugin's compile hooks expect chain id 31337,
+and the fork keeps mainnet's chain id 1 so that `ZamaEthereumConfig` points the escrow at Zama's host
+contracts on mainnet.
+
+The run gives Hardhat's first test account 150 USDC by writing its balance into USDC's storage on the
+fork, wraps it into cUSDC, deploys the escrow, makes it an operator, locks the whole cUSDC balance as an
+existing handle without a proof, releases it, locks again and refunds after the deadline, with a refund
+before the deadline refused in between. After each lock it asks Zama's ACL who may use the locked
+amount.
+
+What it shows: the escrow, compiled as it would be deployed, works with the cUSDC implementation and
+the ACL and executor as they are deployed on mainnet. The token takes the escrow's empty-proof transfers
+for a lock, a release and a refund, and the ACL lets the escrow, the creator, the beneficiary and the
+auditor use each locked amount, and nobody else.
+
+What it cannot show: amounts. Zama's coprocessors compute the ciphertexts and its KMS decrypts them, off
+chain, and a fork has neither, so every amount in the run is a handle nobody can read. The Hardhat tests
+check the amounts in FHEVM mock mode, and the [Sepolia smoke test](#smoke-test) decrypts them on a real
+network. Nor can the run lock a freshly encrypted amount: an input proof comes from Zama's relayer.
+
+### Run of 2026-12-23
+
+Mainnet block 26692589, Hardhat 2.28.6 with its default hardfork, Osaka, the one mainnet runs. Gas
+includes the token's share; a hardfork that reprices gas changes these figures.
+
+| Step | Result | Gas |
+| --- | --- | ---: |
+| cUSDC and Zama's ACL on the fork | ok | |
+| wrap 100 USDC into cUSDC (after `approve`, 55,558) | ok | 392,150 |
+| deploy the escrow for cUSDC | ok | 965,224 |
+| `setOperator(escrow, now + 1 h)` | ok | 51,129 |
+| lock the balance without a proof (after `ACL.allow(balance, escrow)`, 58,400) | ok | 549,278 |
+| release to the beneficiary | ok | 439,198 |
+| wrap 50 more USDC | ok | 366,761 |
+| lock the balance without a proof, deadline in one day | ok | 523,877 |
+| refund before the deadline is refused (`DeadlineNotReached`) | ok | |
+| refund after the deadline | ok | 413,437 |
+| lock a freshly encrypted amount | skipped | |
+
+The token read on that block: "Confidential USDC" (cUSDC), 6 decimals, rate 1, wrapping USDC
+`0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`; proxy `0xe978F22157048E5DB8E5d07971376e86671672B2`,
+implementation `0x2ABad2203Eba104b52cf040cCcFA100Df15687F8`; ACL
+`0xcA2E8f1F656CD25C01F05d0b243Ab1ecd4a8ffb6`.
