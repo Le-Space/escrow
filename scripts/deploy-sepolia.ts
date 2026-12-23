@@ -5,12 +5,11 @@
  *
  *   SEPOLIA_RPC_URL=https://...        # any Sepolia JSON-RPC endpoint
  *   DEPLOYER_PRIVATE_KEY=0x...         # a throwaway key holding a little Sepolia ETH
- *   ESCROW_AUDITOR=0x...               # required: may decrypt every locked amount
  *   ESCROW_TOKEN=0x...                 # optional: defaults to Zama's cUSDTMock
  *
  *   npm run deploy:sepolia
  *
- * The auditor is fixed for the contract's lifetime. Changing it means deploying a new escrow.
+ * The contract has no auditor of its own: each lock names one, or nobody.
  */
 import { ethers, network } from "hardhat";
 
@@ -56,7 +55,6 @@ async function main() {
     throw new Error(`SEPOLIA_RPC_URL serves chain ${chainId}, not Sepolia (${SEPOLIA_CHAIN_ID}).`);
   }
 
-  const auditor = addressFromEnv("ESCROW_AUDITOR");
   const token = addressFromEnv("ESCROW_TOKEN", CUSDT_MOCK_SEPOLIA);
 
   const [deployer] = await ethers.getSigners();
@@ -76,15 +74,14 @@ async function main() {
   console.log(`network   sepolia (${chainId})`);
   console.log(`deployer  ${deployer.address}, ${ethers.formatEther(await ethers.provider.getBalance(deployer))} ETH`);
   console.log(`token     ${token} (${await tokenInfo.name()}, ${await tokenInfo.symbol()})`);
-  console.log(`auditor   ${auditor}`);
 
   const factory = await ethers.getContractFactory("ConfidentialTodoEscrow", deployer);
 
-  // The constructor checks ERC-7984 support through ERC-165 and a non-zero auditor. Estimating the
-  // deployment runs those checks for free and names the failure before any gas is spent.
+  // The constructor checks ERC-7984 support through ERC-165. Estimating the deployment runs that check
+  // for free and names the failure before any gas is spent.
   try {
     await ethers.provider.estimateGas({
-      ...(await factory.getDeployTransaction(token, auditor)),
+      ...(await factory.getDeployTransaction(token)),
       from: deployer.address,
     });
   } catch (error) {
@@ -94,7 +91,7 @@ async function main() {
     });
   }
 
-  const escrow = await factory.deploy(token, auditor);
+  const escrow = await factory.deploy(token);
   const deployment = escrow.deploymentTransaction();
   console.log(`tx        ${deployment?.hash}`);
   const receipt = await deployment?.wait(CONFIRMATIONS);

@@ -9,7 +9,9 @@
  * `npx hardhat verify` submits a minimal input first, the escrow and its imports only. For this
  * deployment Etherscan refused that ("Compiled contract deployment bytecode does NOT match"), and
  * hardhat-verify 2.1.3 stopped there instead of retrying with the full input. The constructor
- * arguments are read from the deployed escrow (`token()`, `auditor()`).
+ * argument, the token, is read from the deployed escrow (`token()`). An escrow deployed before the
+ * auditor moved to `lock` also took an auditor in its constructor; verify one of those from the commit it
+ * was deployed from.
  *
  * Signs nothing and sends no transaction. Compile the commit that was deployed.
  */
@@ -58,11 +60,11 @@ async function main() {
 
   const escrow = new ethers.Contract(
     address,
-    ["function token() view returns (address)", "function auditor() view returns (address)"],
+    ["function token() view returns (address)"],
     ethers.provider,
   );
-  const [token, auditor] = await Promise.all([escrow.token(), escrow.auditor()]);
-  const constructorArguments = ethers.AbiCoder.defaultAbiCoder().encode(["address", "address"], [token, auditor]);
+  const token: string = await escrow.token();
+  const constructorArguments = ethers.AbiCoder.defaultAbiCoder().encode(["address"], [token]);
 
   const buildInfo = await artifacts.getBuildInfo(CONTRACT);
   if (!buildInfo) {
@@ -91,7 +93,7 @@ async function main() {
     }
     throw new Error(`Etherscan refused the submission: ${submitted.result}`);
   }
-  console.log(`submitted: token ${token}, auditor ${auditor}; waiting for Etherscan`);
+  console.log(`submitted: token ${token}; waiting for Etherscan`);
 
   const deadline = Date.now() + TIMEOUT_MS;
   for (;;) {
