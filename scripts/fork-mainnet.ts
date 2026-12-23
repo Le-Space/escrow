@@ -145,7 +145,21 @@ async function main() {
   if (network.name !== "hardhat" || chainId !== 1n) {
     throw new Error("Run this through `npm run fork:mainnet`: it needs the in-process network as a copy of mainnet.");
   }
-  const [, creator, beneficiary, auditor, stranger] = await ethers.getSigners();
+  // Every account is a fresh address the fork impersonates, so nothing is signed and no account brings state from
+  // mainnet. Hardhat's well-known test accounts have public keys: anyone can send them tokens on mainnet, and a
+  // fork inherits what they hold.
+  const fresh = async () => {
+    const address = E.getAddress(E.hexlify(E.randomBytes(20)));
+    await network.provider.send("hardhat_setBalance", [address, E.toBeHex(E.parseEther("10"))]);
+    return ethers.getImpersonatedSigner(address);
+  };
+  const [deployer, creator, beneficiary, auditor, stranger] = [
+    await fresh(),
+    await fresh(),
+    await fresh(),
+    await fresh(),
+    await fresh(),
+  ];
   const cusdc = new Contract(CUSDC, cusdcAbi, ethers.provider);
   const usdcToken = new Contract(USDC, usdcAbi, ethers.provider);
   const acl = new Contract(ACL, aclAbi, ethers.provider);
@@ -154,7 +168,7 @@ async function main() {
 
   const block = await ethers.provider.getBlock("latest");
   log(`Fork of Ethereum mainnet at block ${block?.number}, ${new Date(Number(block?.timestamp) * 1000).toISOString()}`);
-  log(`Creator ${creator.address}, beneficiary ${beneficiary.address}, auditor ${auditor.address} (Hardhat's test accounts)`);
+  log(`Creator ${creator.address}, beneficiary ${beneficiary.address}, auditor ${auditor.address} (fresh addresses)`);
 
   const ready = await step("cUSDC and Zama's ACL on the fork", async () => {
     const implementation = E.getAddress(E.dataSlice(await ethers.provider.getStorage(CUSDC, EIP1967_IMPLEMENTATION), 12));
@@ -229,7 +243,7 @@ async function main() {
   if (!(await step("wrap 100 USDC into cUSDC", () => wrap(creator, usdc(100))))) return;
 
   const deployed = await step("deploy the escrow for cUSDC", async () => {
-    const factory = await ethers.getContractFactory("ConfidentialTodoEscrow");
+    const factory = await ethers.getContractFactory("ConfidentialTodoEscrow", deployer);
     escrow = (await factory.deploy(CUSDC, auditor.address)) as unknown as ConfidentialTodoEscrow;
     const receipt = await escrow.deploymentTransaction()!.wait();
     escrowAddress = await escrow.getAddress();

@@ -20,7 +20,9 @@ const deployerPrivateKey = process.env.DEPLOYER_PRIVATE_KEY;
 const forkMainnet = process.env.FORK === "mainnet";
 const mainnetRpcUrl = process.env.MAINNET_RPC_URL ?? "";
 if (forkMainnet && !mainnetRpcUrl) {
-  throw new Error("FORK=mainnet needs MAINNET_RPC_URL: a mainnet JSON-RPC endpoint that serves state at the fork block.");
+  throw new Error(
+    "FORK=mainnet needs MAINNET_RPC_URL: a mainnet JSON-RPC endpoint that serves state at the fork block."
+  );
 }
 const mainnetForkBlock = process.env.MAINNET_FORK_BLOCK ? Number(process.env.MAINNET_FORK_BLOCK) : undefined;
 
@@ -28,8 +30,11 @@ const config: HardhatUserConfig = {
   defaultNetwork: "hardhat",
   networks: {
     // chainId 31337 is what ZamaEthereumConfig maps to the mock host contracts.
+    // The blocks mined on the fork have no base fee. Without this, the first of them now and then demanded
+    // more than Hardhat's own automatic fee offered, and the first transaction was refused (on 2026-12-23:
+    // 210,397,064 wei demanded, 206,032,273 offered). Gas used does not depend on it.
     hardhat: forkMainnet
-      ? { chainId: 1, forking: { url: mainnetRpcUrl, blockNumber: mainnetForkBlock } }
+      ? { chainId: 1, forking: { url: mainnetRpcUrl, blockNumber: mainnetForkBlock }, initialBaseFeePerGas: 0 }
       : { chainId: 31337 },
     sepolia: {
       chainId: 11155111,
