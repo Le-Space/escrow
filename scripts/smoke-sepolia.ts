@@ -4,7 +4,7 @@
  *   npm run smoke:sepolia:dry   # needs no key: signs nothing, sends nothing
  *   npm run smoke:sepolia       # full run: DEPLOYER_PRIVATE_KEY locks and releases cUSDTMock and pays the gas
  *
- * Read from contracts/.env (git ignores it; see .env.example) or the shell, which wins:
+ * Read from .env in the repository root (git ignores it; see .env.example) or the shell, which wins:
  *
  *   SEPOLIA_RPC_URL=https://...  # required, never printed
  *   DEPLOYER_PRIVATE_KEY=0x...   # full run only: the creator. The dry run never reads it.

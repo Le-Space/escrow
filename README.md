@@ -9,15 +9,20 @@ budget is an ERC-7984 confidential token, such as Zama's cUSDT, and its amount s
 Alice, Bob and an auditor can decrypt it, nobody else (with one token-side exception, see
 [Who can decrypt](#who-can-decrypt)).
 
-This directory is its own project with its own `package.json`. The app's `pnpm install` does not
-see it (see [Why npm](#why-npm)), and nothing in the app's CI runs it.
+The contracts lived in `apps/escrow01/contracts` of
+[Le-Space/simple-todo](https://github.com/Le-Space/simple-todo) and moved here on 2026-12-22, with
+their history. The app, its docs and the demo deployment on Sepolia stay in that chapter for now.
 
 ```sh
-cd contracts
-npm ci          # Node 22 or later
+git clone https://github.com/Le-Space/escrow.git
+cd escrow
+npm ci          # Node 22 or later, not pnpm (see Why npm)
 npm test        # FHEVM mock mode, no network
 npm run typecheck
 ```
+
+The same three commands run on every pull request and on `main`
+([`.github/workflows/contracts.yml`](.github/workflows/contracts.yml)), with no key and no secret.
 
 Deploying, verifying and smoke-testing on Sepolia: see the [Sepolia runbook](#sepolia-runbook).
 
@@ -153,15 +158,12 @@ together.
 
 ### Why npm
 
-Zama's template and the plugin's instructions use npm. And pnpm is a trap here: the repository root
-is a pnpm workspace (`pnpm-workspace.yaml`: `apps/*`, `packages/*`, `tools/*`), and `contracts/` is
-not one of its packages. pnpm inside `contracts/` would have to be told to leave that workspace
-alone (`--ignore-workspace`); npm ignores the workspace file and installs `contracts/` on its own,
-from its own `package-lock.json`.
+Zama's template and the plugin's instructions use npm, and the lockfile is npm's
+`package-lock.json`. `.gitignore` refuses a pnpm or yarn lockfile, so a second one cannot creep in.
 
-The app's install is unaffected: the workspace never reaches into `contracts/`. The app's
-`.prettierignore` (`apps/escrow01/.prettierignore`) skips `contracts/`; the ESLint configuration
-matches no file in it.
+npm also suited the project's first home: in simple-todo it sat inside a pnpm workspace without
+being one of its packages, and npm ignores the workspace file where pnpm would have needed
+`--ignore-workspace`.
 
 ### Why `@zama-fhe/sdk`
 
@@ -176,14 +178,14 @@ so the script exits explicitly.
 
 ## Sepolia runbook
 
-In this order, all in `contracts/`: [prerequisites](#prerequisites), [`.env`](#env),
+In this order, all in the repository root: [prerequisites](#prerequisites), [`.env`](#env),
 [deploy](#deploy), [record the deployment](#record-the-deployment),
 [verify the source](#verify-the-source), [smoke test](#smoke-test), and for the next deployment the
 [redeploy checklist](#redeploy-checklist).
 
 ### Prerequisites
 
-- Node 22 or later, and `npm ci` in `contracts/` (not pnpm, see [Why npm](#why-npm)).
+- Node 22 or later, and `npm ci` in the repository root (not pnpm, see [Why npm](#why-npm)).
 - A Sepolia JSON-RPC endpoint.
 - A throwaway key that holds Sepolia ETH and nothing else. The deployment used 950,017 gas, a full
   smoke run needs about 2 to 3.5 M gas. The dry smoke run and Sourcify need no key; Etherscan needs
@@ -271,8 +273,11 @@ not retried. Each step prints `ok`, `FAILED` or `skipped` as it runs. The run en
 step, result, time, relayer attempts and Etherscan link, and exits with 1 if any step failed.
 
 Every step of both modes, explained simply and technically with the transactions of the full run of
-2026-09-16, is in [docs/smoke-test.md](../docs/smoke-test.md). What the test does not cover, whom the
-escrow trusts and what is still open is in [docs/security.md](../docs/security.md).
+2026-09-16, is in the chapter's
+[docs/smoke-test.md](https://github.com/Le-Space/simple-todo/blob/main/apps/escrow01/docs/smoke-test.md).
+What the test does not cover, whom the escrow trusts and what is still open is in its
+[docs/security.md](https://github.com/Le-Space/simple-todo/blob/main/apps/escrow01/docs/security.md).
+Both describe the Sepolia demo and stay in simple-todo for now.
 
 #### Dry run
 
@@ -428,7 +433,9 @@ need a newer `@fhevm/solidity` and SDK:
 5. [Record the deployment](#record-the-deployment), including `DEFAULT_ESCROW` in
    `scripts/smoke-sepolia.ts`.
 6. `npm run smoke:sepolia:dry`, then `npm run smoke:sepolia`.
-7. Point the app at the new address. It is written in four places: `ESCROW_ADDRESS` and
+7. Point the app at the new address. The app is still in `apps/escrow01` of
+   [Le-Space/simple-todo](https://github.com/Le-Space/simple-todo), and the paths below are relative
+   to that folder. The address is written in four places: `ESCROW_ADDRESS` and
    `ESCROW_DEPLOY_BLOCK` in `src/lib/chain/config.js`, the technical explanations in
    `src/lib/explanations/index.js` (and the address they are tested against in
    `explanations.spec.js`), and the technical consent text in `src/lib/i18n/{en,de}.json`; the docs
