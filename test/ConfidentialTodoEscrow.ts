@@ -5,7 +5,7 @@ import { expect } from "chai";
 import type { ContractTransactionReceipt, ContractTransactionResponse } from "ethers";
 import { ethers, fhevm } from "hardhat";
 
-import type { ConfidentialTodoEscrow, ConfidentialUSDTMock, USDTMock } from "../types";
+import type { ConfidentialTodoEscrow, ConfidentialTokenNextMock, ConfidentialUSDTMock, USDTMock } from "../types";
 
 // ConfidentialTodoEscrow.Status
 const Status = { None: 0n, Locked: 1n, Released: 2n, Refunded: 3n };
@@ -443,6 +443,38 @@ describe("ConfidentialTodoEscrow", function () {
     expect(await balanceOf(mallory)).to.equal(usdt(300));
   });
 
+  it("needs the escrow to be allowed on a handle given without a proof", async function () {
+    await wrap(alice, usdt(80));
+    await approveEscrow(alice);
+    const ref = todoRef("todo-own-balance");
+
+    // Alice may use the handle of her own balance; the escrow may not, so it cannot hand it on.
+    const balance = await cusdt.confidentialBalanceOf(alice.address);
+    await expect(escrow.connect(alice).lock(ref, bob.address, balance, "0x", await deadlineIn(DAY)))
+      .to.be.revertedWithCustomError(...fhevm.revertedWithCustomErrorArgs("ACL", "SenderNotAllowed"))
+      .withArgs(escrowAddress);
+
+    // Once she allows the escrow on it, her whole balance is locked, still without a proof.
+    const { ACLAddress } = await fhevm.getCoprocessorConfig(escrowAddress);
+    const acl = new ethers.Contract(ACLAddress, ["function allow(bytes32 handle, address account)"], alice);
+    await mined(acl.allow(balance, escrowAddress));
+    await mined(escrow.connect(alice).lock(ref, bob.address, balance, "0x", await deadlineIn(DAY)));
+    expect(await lockedAmount(alice, ref, alice)).to.equal(usdt(80));
+    expect(await balanceOf(alice)).to.equal(0n);
+  });
+
+  it("locks an encrypted 0 for a zero handle without a proof", async function () {
+    await wrap(alice, usdt(10));
+    await approveEscrow(alice);
+    const ref = todoRef("todo-zero-handle");
+
+    await mined(escrow.connect(alice).lock(ref, bob.address, ethers.ZeroHash, "0x", await deadlineIn(DAY)));
+
+    expect((await escrow.escrowOf(alice.address, ref)).status).to.equal(Status.Locked);
+    expect(await lockedAmount(alice, ref, alice)).to.equal(0n);
+    expect(await balanceOf(alice)).to.equal(usdt(10));
+  });
+
   it("validates a lock's arguments before touching the token", async function () {
     const ref = todoRef("todo-arguments");
     const input = await fhevm.createEncryptedInput(escrowAddress, alice.address).add64(usdt(1)).encrypt();
@@ -531,5 +563,129 @@ describe("ConfidentialTodoEscrow", function () {
         "bytes32 todoRef",
       ]);
     }
+  });
+});
+
+// The interface a token like cUSDC may be upgraded to, while an escrow already deployed cannot change:
+// OpenZeppelin's ERC-7984 as of 0.6.0-rc.0, with no transfers that take a bare handle and with an
+// encrypted spending limit per operator.
+describe("ConfidentialTodoEscrow against OpenZeppelin's ERC-7984 0.6.0-rc.0", function () {
+  let alice: HardhatEthersSigner;
+  let bob: HardhatEthersSigner;
+  let auditor: HardhatEthersSigner;
+
+  let usdc: USDTMock;
+  let token: ConfidentialTokenNextMock;
+  let tokenAddress: string;
+  let escrow: ConfidentialTodoEscrow;
+  let escrowAddress: string;
+
+  // The limit handle that makes an operator unlimited, ~bytes32(0).
+  const UNLIMITED = ethers.toBeHex(ethers.MaxUint256, 32);
+
+  before(async function () {
+    [, alice, bob, auditor] = await ethers.getSigners();
+  });
+
+  beforeEach(async function () {
+    if (!fhevm.isMock) this.skip();
+
+    usdc = await (await ethers.getContractFactory("USDTMock")).deploy();
+    token = await (await ethers.getContractFactory("ConfidentialTokenNextMock")).deploy(await usdc.getAddress());
+    tokenAddress = await token.getAddress();
+    escrow = await (await ethers.getContractFactory("ConfidentialTodoEscrow")).deploy(tokenAddress, auditor.address);
+    escrowAddress = await escrow.getAddress();
+  });
+
+  async function wrap(holder: HardhatEthersSigner, amount: bigint) {
+    await mined(usdc.mint(holder.address, amount));
+    await mined(usdc.connect(holder).approve(tokenAddress, amount));
+    await mined(token.connect(holder).wrap(holder.address, amount));
+  }
+
+  async function lock(creator: HardhatEthersSigner, ref: string, amount: bigint, deadline: number) {
+    const input = await fhevm.createEncryptedInput(escrowAddress, creator.address).add64(amount).encrypt();
+    return mined(escrow.connect(creator).lock(ref, bob.address, input.handles[0], input.inputProof, deadline));
+  }
+
+  async function balanceOf(holder: HardhatEthersSigner): Promise<bigint> {
+    const handle = await token.confidentialBalanceOf(holder.address);
+    if (handle === ethers.ZeroHash) return 0n;
+    return fhevm.userDecryptEuint(FhevmType.euint64, handle, tokenAddress, holder);
+  }
+
+  async function lockedAmount(ref: string): Promise<bigint> {
+    const { amount } = await escrow.escrowOf(alice.address, ref);
+    return fhevm.userDecryptEuint(FhevmType.euint64, amount, escrowAddress, alice);
+  }
+
+  it("is a token without the transfers that take a bare handle, which the escrow accepts by its new id", async function () {
+    // It reports the ERC-165 id of the 0.6 interface and not the 0.5 one; the escrow was deployed against it anyway.
+    expect(await token.supportsInterface("0x2f40018a")).to.equal(true);
+    expect(await token.supportsInterface("0x4958f2a4")).to.equal(false);
+    expect(await escrow.token()).to.equal(tokenAddress);
+
+    const bare = new ethers.Interface([
+      "function confidentialTransfer(address to, bytes32 amount)",
+      "function confidentialTransferFrom(address from, address to, bytes32 amount)",
+    ]);
+    const handle = ethers.hexlify(ethers.randomBytes(32));
+    for (const data of [
+      bare.encodeFunctionData("confidentialTransfer", [bob.address, handle]),
+      bare.encodeFunctionData("confidentialTransferFrom", [alice.address, bob.address, handle]),
+    ]) {
+      await expect(alice.sendTransaction({ to: tokenAddress, data })).to.be.reverted;
+    }
+  });
+
+  it("locks and releases with an unlimited operator", async function () {
+    await wrap(alice, usdt(500));
+    await mined(token.connect(alice).setOperator(escrowAddress, (await time.latest()) + 10 * 60, UNLIMITED, "0x"));
+    const ref = todoRef("todo-next-release");
+
+    await lock(alice, ref, usdt(200), (await time.latest()) + 7 * DAY);
+    expect(await lockedAmount(ref)).to.equal(usdt(200));
+    expect(await balanceOf(alice)).to.equal(usdt(300));
+
+    await mined(escrow.connect(alice).release(ref));
+    expect((await escrow.escrowOf(alice.address, ref)).status).to.equal(Status.Released);
+    expect(await balanceOf(bob)).to.equal(usdt(200));
+  });
+
+  it("refunds after the deadline", async function () {
+    await wrap(alice, usdt(100));
+    await mined(token.connect(alice).setOperator(escrowAddress, (await time.latest()) + 10 * 60, UNLIMITED, "0x"));
+    const ref = todoRef("todo-next-refund");
+    const deadline = (await time.latest()) + DAY;
+
+    await lock(alice, ref, usdt(100), deadline);
+    expect(await balanceOf(alice)).to.equal(0n);
+
+    await time.increaseTo(deadline + 1);
+    await mined(escrow.connect(alice).refund(ref));
+    expect((await escrow.escrowOf(alice.address, ref)).status).to.equal(Status.Refunded);
+    expect(await balanceOf(alice)).to.equal(usdt(100));
+  });
+
+  it("moves nothing for a lock above the operator's limit, and the limit's worth below it", async function () {
+    await wrap(alice, usdt(1000));
+    const limit = await fhevm.createEncryptedInput(tokenAddress, alice.address).add64(usdt(100)).encrypt();
+    await mined(
+      token
+        .connect(alice)
+        .setOperator(escrowAddress, (await time.latest()) + 10 * 60, limit.handles[0], limit.inputProof),
+    );
+    const deadline = (await time.latest()) + 7 * DAY;
+
+    // Above the limit: the lock goes through over an encrypted 0, as an underfunded one does.
+    const above = todoRef("todo-next-above-limit");
+    await lock(alice, above, usdt(250), deadline);
+    expect((await escrow.escrowOf(alice.address, above)).status).to.equal(Status.Locked);
+    expect(await lockedAmount(above)).to.equal(0n);
+
+    const within = todoRef("todo-next-within-limit");
+    await lock(alice, within, usdt(80), deadline);
+    expect(await lockedAmount(within)).to.equal(usdt(80));
+    expect(await balanceOf(alice)).to.equal(usdt(920));
   });
 });

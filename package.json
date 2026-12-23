@@ -16,7 +16,8 @@
     "verify:sourcify": "hardhat run scripts/verify-sourcify.ts --network sepolia",
     "verify:etherscan": "hardhat run scripts/verify-etherscan.ts --network sepolia",
     "smoke:sepolia": "SMOKE_MODE=full hardhat run scripts/smoke-sepolia.ts --network sepolia",
-    "smoke:sepolia:dry": "SMOKE_MODE=dry hardhat run scripts/smoke-sepolia.ts --network sepolia"
+    "smoke:sepolia:dry": "SMOKE_MODE=dry hardhat run scripts/smoke-sepolia.ts --network sepolia",
+    "fork:mainnet": "hardhat compile && FORK=mainnet hardhat run --no-compile scripts/fork-mainnet.ts"
   },
   "dependencies": {
     "@fhevm/solidity": "0.11.1",
@@ -32,6 +33,7 @@
     "@nomicfoundation/hardhat-ethers": "3.1.3",
     "@nomicfoundation/hardhat-network-helpers": "1.1.2",
     "@nomicfoundation/hardhat-verify": "2.1.3",
+    "@openzeppelin/confidential-contracts-next": "npm:@openzeppelin/confidential-contracts@0.6.0-rc.0",
     "@typechain/ethers-v6": "0.5.1",
     "@typechain/hardhat": "9.1.0",
     "@types/chai": "4.3.20",
