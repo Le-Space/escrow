@@ -6,8 +6,8 @@ the `escrow01` chapter, [NiKrause/simple-todo#382](https://github.com/NiKrause/s
 from before the repository moved to Le-Space). Alice locks a budget for a
 todo she delegated to Bob, and releases it when he is done, or takes it back after a deadline. The
 budget is an ERC-7984 confidential token, such as Zama's cUSDT, and its amount stays encrypted:
-Alice, Bob and an auditor can decrypt it, nobody else (with one token-side exception, see
-[Who can decrypt](#who-can-decrypt)).
+Alice, Bob and, if Alice names one for that lock, an auditor can decrypt it, nobody else (with one
+token-side exception, see [Who can decrypt](#who-can-decrypt)).
 
 The contracts lived in `apps/escrow01/contracts` of
 [Le-Space/simple-todo](https://github.com/Le-Space/simple-todo) and moved here on 2026-12-22, with
@@ -35,13 +35,13 @@ it finds the FHEVM host contracts by chain id (Ethereum, Sepolia, local Hardhat)
 
 | Function | Who | What |
 | --- | --- | --- |
-| `constructor(IERC7984 token, address auditor)` | deployer | Reverts unless `token` declares ERC-7984 through ERC-165, in the interface of OpenZeppelin's confidential contracts 0.5 (`0x4958f2a4`) or 0.6 (`0x2f40018a`). Both are immutable. |
-| `lock(bytes32 todoRef, address beneficiary, externalEuint64 encAmount, bytes inputProof, uint64 deadline)` | creator | Pulls the amount from the caller with `confidentialTransferFrom` and stores the handle of what actually arrived. |
+| `constructor(IERC7984 token)` | deployer | Reverts unless `token` declares ERC-7984 through ERC-165, in the interface of OpenZeppelin's confidential contracts 0.5 (`0x4958f2a4`) or 0.6 (`0x2f40018a`). The token is immutable. |
+| `lock(bytes32 todoRef, address beneficiary, externalEuint64 encAmount, bytes inputProof, uint64 deadline, address auditor)` | creator | Pulls the amount from the caller with `confidentialTransferFrom` and stores the handle of what actually arrived. `auditor` may decrypt it too; the zero address names nobody. |
 | `release(bytes32 todoRef)` | creator | Sends the locked amount to the beneficiary with `confidentialTransfer`. Any time while locked. |
 | `refund(bytes32 todoRef)` | creator | Sends it back to the creator, from the first block after `deadline`. |
-| `escrowOf(address creator, bytes32 todoRef)` | anyone | `(beneficiary, deadline, status, amount)`; `amount` is a handle. |
+| `escrowOf(address creator, bytes32 todoRef)` | anyone | `(beneficiary, deadline, status, amount, auditor)`; `amount` is a handle, `auditor` the zero address when the creator named nobody. |
 
-Events `Locked(creator, todoRef, beneficiary, deadline)`, `Released(creator, todoRef, beneficiary)`
+Events `Locked(creator, todoRef, beneficiary, deadline, auditor)`, `Released(creator, todoRef, beneficiary)`
 and `Refunded(creator, todoRef)` carry no amounts and no amount handles. There is no owner and, for
 now, no fee.
 
@@ -107,10 +107,19 @@ it first. Each reference is used once per creator; after a release or refund, lo
 
 ### Who can decrypt
 
-The stored amount is allowed to the escrow itself, the creator, the beneficiary and the auditor. The
-token keeps its own access to handles it returned (OpenZeppelin's `ERC7984` does that), which it
-needs to compute with them. Nobody else can decrypt, and the amount stays decryptable by those
-three after a release or refund, as the record of what was locked.
+The stored amount is allowed to the escrow itself, the creator, the beneficiary and the auditor the
+creator named in `lock`, if any. The token keeps its own access to handles it returned
+(OpenZeppelin's `ERC7984` does that), which it needs to compute with them. Nobody else can decrypt,
+and the amount stays decryptable by them after a release or refund, as the record of what was
+locked.
+
+The auditor belongs to one lock. An auditor named on one escrow cannot read another's amount, and
+the zero address names nobody, so then only the two parties can. The ACL cannot take a permission
+back: once named, an auditor can read that amount for as long as the ciphertext exists, and cannot be
+changed or removed. Its address is public, in the `Locked` event and in `escrowOf`, so the
+beneficiary can see who it is before starting the work. The contract has no auditor of its own. The
+Sepolia deployment of 2026-09-16 still runs the earlier source, which took one auditor in its
+constructor and allowed it every amount ever locked there.
 
 One exception depends on the token. Zama's cUSDTMock (`ConfidentialWrapper`) lets its owner add
 observers, and grants each one a wildcard user-decryption delegation over the handles the token may
@@ -138,7 +147,8 @@ User operations bundled into one transaction (an ERC-4337 bundle, a batched call
 
 ### What stays public
 
-- Who locks, for whom, when, the deadline, which function was called and the todo reference.
+- Who locks, for whom, with which auditor, when, the deadline, which function was called and the
+  todo reference.
 - The amount at the boundary where USDT is wrapped into or unwrapped out of the confidential token.
 - Nothing forces a release: it stays the creator's decision, and the beneficiary has no on-chain
   claim, as in de2do.
@@ -236,12 +246,12 @@ also keeps the RPC URL out of its output.
 | --- | --- | --- |
 | `SEPOLIA_RPC_URL` | every Sepolia script | Any Sepolia JSON-RPC endpoint. |
 | `DEPLOYER_PRIVATE_KEY` | `deploy:sepolia`, `smoke:sepolia` | The deployer, and the creator in the full smoke run. |
-| `ESCROW_AUDITOR` | `deploy:sepolia` | Required. May decrypt every amount locked in the escrow, for the contract's lifetime. |
 | `ESCROW_TOKEN` | `deploy:sepolia` | Optional, defaults to cUSDTMock. |
 | `ETHERSCAN_API_KEY` | `verify:etherscan` | |
 
 Per run, on the command line: `ESCROW_ADDRESS` and `ESCROW_DEPLOY_TX` for the verify scripts, and
 `ESCROW_ADDRESS`, `SMOKE_AMOUNT`, `SMOKE_REFUND` and `SMOKE_DEBUG` for the [smoke test](#smoke-test).
+The smoke test needs `ESCROW_ADDRESS` until a deployment of this source is recorded below.
 
 ### Deploy
 
@@ -250,8 +260,8 @@ npm run deploy:sepolia
 ```
 
 [`scripts/deploy-sepolia.ts`](scripts/deploy-sepolia.ts) refuses any other network, checks that the
-token is a contract, estimates the deployment first so a non-ERC-7984 token or a zero auditor fails
-before any gas is spent, waits for two confirmations, checks `confidentialProtocolId()`, and prints
+token is a contract, estimates the deployment first so a non-ERC-7984 token fails before any gas is
+spent, waits for two confirmations, checks `confidentialProtocolId()`, and prints
 the escrow's address and block and the two commands that verify its source. The default token is
 Zama's cUSDTMock, `0x4E7B06D78965594eB5EF5414c357ca21E1554491` (6 decimals, rate 1, over USDTMock
 `0xa7dA08FafDC9097Cc0E7D4f113A61e31d7e8e9b0`, whose `mint` anyone may call, up to 1,000,000 tokens a
@@ -260,20 +270,23 @@ call).
 ### Record the deployment
 
 Copy what the deployment printed into this table, and the address into `DEFAULT_ESCROW` in
-[`scripts/smoke-sepolia.ts`](scripts/smoke-sepolia.ts).
+[`scripts/smoke-sepolia.ts`](scripts/smoke-sepolia.ts). `DEFAULT_ESCROW` is empty for now: the
+deployment below runs an earlier source, whose `lock` the scripts of this one cannot call.
 
 | | |
 | --- | --- |
 | Escrow | [`0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429`](https://sepolia.etherscan.io/address/0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429) |
 | Deployed | 2026-09-16, block 11716748, [transaction](https://sepolia.etherscan.io/tx/0xaa01bc53d37c2fdb970ce663c004f58bb5b9ae90571979c24acdfbf3d81cbd60), 950,017 gas |
 | Token | cUSDTMock `0x4E7B06D78965594eB5EF5414c357ca21E1554491` |
-| Auditor | `0xd81Ad65eF9DdBC6Cf1A81FF2EF21B372EFBf4621`, the deployer's own address, for now. Another auditor means another deployment. |
+| Auditor | `0xd81Ad65eF9DdBC6Cf1A81FF2EF21B372EFBf4621`, the deployer's own address, fixed in the constructor of that earlier source for every lock. |
 | Source | Verified on [Etherscan](https://sepolia.etherscan.io/address/0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429#code) and [Sourcify](https://repo.sourcify.dev/11155111/0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429), and shown as verified on [Blockscout](https://eth-sepolia.blockscout.com/address/0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429?tab=contract) (2026-09-16, see [Verify the source](#verify-the-source)) |
 
-This deployment runs the contract as it was before the escrow moved to the token's transfers that take
-an input proof ([Which token calls](#which-token-calls)): it still calls the bare-handle transfers,
-which cUSDTMock has. Until it is redeployed, the comparison below holds for that earlier source, the
-contract as of commit `5619536` (2026-09-16), not for this directory's build.
+This deployment runs the contract as it was before two changes: the escrow moved to the token's
+transfers that take an input proof ([Which token calls](#which-token-calls)), and the auditor moved
+from the constructor to `lock` ([Who can decrypt](#who-can-decrypt)). It still calls the bare-handle
+transfers, which cUSDTMock has, and allows one auditor every amount. Until it is redeployed, the
+comparison below holds for that earlier source, the contract as of commit `5619536` (2026-09-16), not
+for this directory's build.
 
 Its runtime code matched that build (solc 0.8.27) byte for byte outside the seven
 immutable slots, which hold the token (five) and the auditor (two). Sourcify reports `match` for
@@ -293,7 +306,8 @@ Neither signs anything, and the deployment prints both commands with its address
 - **Etherscan**, with `ETHERSCAN_API_KEY` in `.env` (it is never printed):
   `ESCROW_ADDRESS=0x... npm run verify:etherscan`.
   [`scripts/verify-etherscan.ts`](scripts/verify-etherscan.ts) submits the full standard JSON input and
-  reads the constructor arguments from the escrow.
+  reads the constructor argument, the token, from the escrow. The deployment of 2026-09-16 took an
+  auditor too; verify it with the script of commit `5619536`.
 
 `npx hardhat verify` works for neither here. hardhat-verify 2.1.3, its last release for Hardhat 2,
 calls Sourcify endpoints that Sourcify has removed. On Etherscan it first submits a minimal input,
@@ -326,7 +340,7 @@ npm run smoke:sepolia:dry
 It needs only `SEPOLIA_RPC_URL`: it does not read the key, signs nothing and sends nothing. It
 
 1. checks that the RPC serves chain 11155111;
-2. reads the escrow's code, `token()`, `auditor()` and `confidentialProtocolId()`, and the token's
+2. reads the escrow's code, `token()` and `confidentialProtocolId()`, and the token's
    metadata, `rate()`, `underlying()`, `paused()`, `observers()` and the USDTMock mint cap;
 3. encrypts `SMOKE_AMOUNT` (default 1 cUSDTMock) for the escrow and a random address through the
    relayer;
@@ -363,16 +377,17 @@ npm run smoke:sepolia                  # SMOKE_AMOUNT=1 by default
 SMOKE_REFUND=1 npm run smoke:sepolia   # also a refund, a few minutes longer
 ```
 
-It needs `DEPLOYER_PRIVATE_KEY` with Sepolia ETH; that account is the creator, and in this deployment
-also the auditor. The beneficiary is a wallet made in memory for the run. It only signs decryption
+It needs `DEPLOYER_PRIVATE_KEY` with Sepolia ETH; that account is the creator. Every lock names no
+auditor, the default planned for the app's lock form. The beneficiary is a wallet made in memory for
+the run. It only signs decryption
 requests, needs no ETH, and its key is never printed.
 
 | Step | What it does | Passes when |
 | --- | --- | --- |
 | 1. Fund | Decrypts the creator's cUSDTMock balance. Below `SMOKE_AMOUNT` (twice that with `SMOKE_REFUND`) it mints USDTMock, approves cUSDTMock (a non-zero allowance goes to 0 first, USDT's rule) and wraps. | The transactions are mined. |
 | 2. Operator | `setOperator(escrow, now + 1 h)` | `isOperator(creator, escrow)` |
-| 3. Lock | Encrypts `SMOKE_AMOUNT` for (escrow, creator) and locks it for the beneficiary under `keccak256(abi.encode("smoke-<timestamp>", salt))`, deadline in one day. | `Locked` is emitted. |
-| 4. Check | `escrowOf`, then user decryption of the amount as creator and as beneficiary, each with its own EIP-712 permit. | Status `Locked`; both decrypt to `SMOKE_AMOUNT`. |
+| 3. Lock | Encrypts `SMOKE_AMOUNT` for (escrow, creator) and locks it for the beneficiary under `keccak256(abi.encode("smoke-<timestamp>", salt))`, deadline in one day, no auditor. | `Locked` is emitted. |
+| 4. Check | `escrowOf`, then user decryption of the amount as creator and as beneficiary, each with its own EIP-712 permit. | Status `Locked`, no auditor; both decrypt to `SMOKE_AMOUNT`. |
 | 5. Shortfall | Locks 2^64 - 1, more than any balance, under a second `todoRef`. | The lock goes through, and its amount decrypts to 0. |
 | 6. Release | Releases the first lock; `escrowOf`; the beneficiary decrypts its cUSDTMock balance. | Status `Released`; the balance decrypts to `SMOKE_AMOUNT`. |
 | 7. Refund | Only with `SMOKE_REFUND=1`: locks with a 90 s deadline, decrypts the lock and the creator's balance, waits for a block past the deadline, refunds. | Status `Refunded`; the balance rose by `SMOKE_AMOUNT`. |
@@ -460,12 +475,12 @@ beneficiary's balance handle is non-zero. The seven transactions used 2,269,800 
 
 ### Redeploy checklist
 
-For another auditor or another token, both fixed at deployment, or when Sepolia moves to FHEVM v0.14
+For another token, fixed at deployment, or when Sepolia moves to FHEVM v0.14
 (new ACL, KMS context rotation, unified user decryption; released, not yet on Sepolia), which may
 need a newer `@fhevm/solidity` and SDK:
 
 1. For a protocol change, update the library and SDK first; `npm test` and `npm run typecheck` pass.
-2. Set `ESCROW_AUDITOR`, and `ESCROW_TOKEN` if it changes, in `.env`, and check the deployer's ETH.
+2. Set `ESCROW_TOKEN` in `.env` if it changes, and check the deployer's ETH.
 3. `npm run deploy:sepolia` from a committed tree.
 4. Run the two verify commands the deployment printed.
 5. [Record the deployment](#record-the-deployment), including `DEFAULT_ESCROW` in
@@ -484,8 +499,9 @@ need a newer `@fhevm/solidity` and SDK:
 
 - cUSDTMock is a UUPS proxy whose owner, a contract, can replace the implementation. The escrow's
   balance depends on that implementation staying the ERC-7984 it is today.
-- The auditor can decrypt every amount ever locked in the contract. A leaked auditor key cannot be
-  rotated, only answered with a new deployment.
+- An auditor named at lock can decrypt that escrow's amount for as long as the ciphertext exists. A
+  leaked auditor key cannot be rotated and the permission cannot be taken back, so name nobody when
+  nobody needs to read along.
 - A failed decryption on Sepolia is not necessarily this contract; see
   [Troubleshooting](#troubleshooting).
 
@@ -512,8 +528,9 @@ contracts on mainnet.
 
 The run gives a fresh address 150 USDC by writing its balance into USDC's storage on the fork, wraps
 it into cUSDC, deploys the escrow, makes it an operator, locks the whole cUSDC balance as an existing
-handle without a proof, releases it, locks again and refunds after the deadline, with a refund before
-the deadline refused in between. After each lock it asks Zama's ACL who may use the locked amount.
+handle without a proof and with an auditor, releases it, locks again without an auditor and refunds
+after the deadline, with a refund before the deadline refused in between. After each lock it asks
+Zama's ACL who may use the locked amount.
 Every account in the run is a fresh address that the fork impersonates, so nothing is signed and no
 account brings state from mainnet. Hardhat's well-known test accounts have public keys: anyone can send
 them tokens on mainnet, and a fork inherits what they hold (on 2026-12-23 the first four held
@@ -526,8 +543,8 @@ does not depend on the base fee.
 
 What it shows: the escrow, compiled as it would be deployed, works with the cUSDC implementation and
 the ACL and executor as they are deployed on mainnet. The token takes the escrow's empty-proof transfers
-for a lock, a release and a refund, and the ACL lets the escrow, the creator, the beneficiary and the
-auditor use each locked amount, and nobody else.
+for a lock, a release and a refund, and the ACL lets the escrow, the creator and the beneficiary use
+each locked amount, the auditor only where the lock named one, and nobody else.
 
 What it cannot show: amounts. Zama's coprocessors compute the ciphertexts and its KMS decrypts them, off
 chain, and a fork has neither, so every amount in the run is a handle nobody can read. The Hardhat tests
@@ -536,24 +553,28 @@ network. Nor can the run lock a freshly encrypted amount: an input proof comes f
 
 ### Run of 2026-12-23
 
-Mainnet block 26693405, read through publicnode, Hardhat 2.28.6 with its default hardfork, Osaka, the
-one mainnet runs. Gas includes the token's share; a hardfork that reprices gas changes these figures.
-Earlier runs the same day, through cloudflare-eth.com on blocks 26692589 (with Hardhat's test accounts)
-and 26693251, gave the same results, the gas of each lock within 30 of the figures below.
+Mainnet block 26693414, read through publicnode, Hardhat 2.28.6 with its default hardfork, Osaka, the
+one mainnet runs. Gas includes the token's share; a hardfork that reprices gas changes these figures. An
+earlier run the same day, through cloudflare-eth.com on block 26693266, gave the same figures.
 
 | Step | Result | Gas |
 | --- | --- | ---: |
 | cUSDC and Zama's ACL on the fork | ok | |
 | wrap 100 USDC into cUSDC (after `approve`, 55,558) | ok | 392,150 |
-| deploy the escrow for cUSDC | ok | 965,224 |
+| deploy the escrow for cUSDC | ok | 978,372 |
 | `setOperator(escrow, now + 1 h)` | ok | 51,129 |
-| lock the balance without a proof (after `ACL.allow(balance, escrow)`, 58,400) | ok | 549,290 |
-| release to the beneficiary | ok | 439,198 |
+| lock the balance without a proof, auditor named (after `ACL.allow(balance, escrow)`, 58,400) | ok | 572,399 |
+| release to the beneficiary | ok | 441,294 |
 | wrap 50 more USDC | ok | 366,761 |
-| lock the balance without a proof, deadline in one day | ok | 523,889 |
+| lock the balance without a proof, no auditor, deadline in one day | ok | 520,441 |
 | refund before the deadline is refused (`DeadlineNotReached`) | ok | |
-| refund after the deadline | ok | 413,437 |
+| refund after the deadline | ok | 413,442 |
 | lock a freshly encrypted amount | skipped | |
+
+Before the auditor moved to `lock`, the same run on block 26693405 locked for 549,290 and 523,889 gas,
+with the constructor's auditor, and deployed for 965,224. Step for step, a lock that names an auditor
+now costs about 23,000 gas more, for one more storage slot, and a lock that names nobody about 3,400
+less: it writes that slot too, but skips the ACL grant, which costs about 52,000.
 
 The token read on that block: "Confidential USDC" (cUSDC), 6 decimals, rate 1, wrapping USDC
 `0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`; proxy `0xe978F22157048E5DB8E5d07971376e86671672B2`,

@@ -11,10 +11,11 @@ import {ERC165Checker} from "@openzeppelin/contracts/utils/introspection/ERC165C
  * @notice Holds the budget of a delegated todo in an ERC-7984 confidential token until the todo's
  * creator releases it to the beneficiary, or takes it back after a deadline. The amount is an
  * encrypted `euint64` from the creator's input to the beneficiary's balance: the creator, the
- * beneficiary and the auditor can decrypt it, and nobody else.
+ * beneficiary and the auditor the creator names for that escrow, if any, can decrypt it, and nobody
+ * else.
  *
- * What stays public: who locks, for whom, when, the deadline, which function was called and the
- * todo reference. So `todoRef` must not be a todo's plain id. Compute it off-chain as a salted hash,
+ * What stays public: who locks, for whom, with which auditor, when, the deadline, which function was
+ * called and the todo reference. So `todoRef` must not be a todo's plain id. Compute it off-chain as a salted hash,
  * for example `keccak256(abi.encode(todoId, salt))` with 32 random bytes of `salt` kept with the todo
  * and shared with the beneficiary. Without the salt, anyone who knows a todo's id can find its escrow.
  *
@@ -38,6 +39,7 @@ contract ConfidentialTodoEscrow is ZamaEthereumConfig {
 
     struct Escrow {
         address beneficiary;
+        address auditor;
         uint64 deadline;
         Status status;
         euint64 amount;
@@ -50,18 +52,21 @@ contract ConfidentialTodoEscrow is ZamaEthereumConfig {
     /// @notice The only token this escrow accepts.
     IERC7984 public immutable token;
 
-    /// @notice May decrypt every amount locked here. Fixed at deployment.
-    address public immutable auditor;
-
     mapping(address creator => mapping(bytes32 todoRef => Escrow)) private _escrows;
 
-    /// @dev Events carry no amounts and no amount handles.
-    event Locked(address indexed creator, bytes32 indexed todoRef, address indexed beneficiary, uint64 deadline);
+    /// @dev Events carry no amounts and no amount handles. `auditor` is the zero address when the creator
+    /// named none; it is not indexed, because an event takes three indexed fields at most.
+    event Locked(
+        address indexed creator,
+        bytes32 indexed todoRef,
+        address indexed beneficiary,
+        uint64 deadline,
+        address auditor
+    );
     event Released(address indexed creator, bytes32 indexed todoRef, address indexed beneficiary);
     event Refunded(address indexed creator, bytes32 indexed todoRef);
 
     error TokenNotERC7984(address token);
-    error ZeroAuditor();
     error ZeroTodoRef();
     error InvalidBeneficiary(address beneficiary);
     error InvalidDeadline(uint64 deadline);
@@ -76,21 +81,19 @@ contract ConfidentialTodoEscrow is ZamaEthereumConfig {
     /// against a token of each version.
     bytes4 private constant IERC7984_0_6_INTERFACE_ID = 0x2f40018a;
 
-    constructor(IERC7984 token_, address auditor_) {
+    constructor(IERC7984 token_) {
         if (
             !ERC165Checker.supportsInterface(address(token_), type(IERC7984).interfaceId) &&
             !ERC165Checker.supportsInterface(address(token_), IERC7984_0_6_INTERFACE_ID)
         ) {
             revert TokenNotERC7984(address(token_));
         }
-        if (auditor_ == address(0)) revert ZeroAuditor();
         token = token_;
-        auditor = auditor_;
     }
 
     /**
      * @notice Locks a budget for `todoRef`, pulled from the caller, for `beneficiary`, refundable to the
-     * caller after `deadline`.
+     * caller after `deadline`, readable by `auditor` too unless that is the zero address.
      * @dev Two things must be in place before the call:
      * - the caller made this contract an operator on the token (`token.setOperator(escrow, until)`),
      *   best with an `until` only minutes away. The escrow only ever pulls from `msg.sender`, so nobody
@@ -107,13 +110,19 @@ contract ConfidentialTodoEscrow is ZamaEthereumConfig {
      * escrow stores the handle the token returns, the amount actually transferred, so it never promises
      * more than it holds. The lock succeeds either way and nobody on-chain can tell which happened: the
      * creator should decrypt the stored amount (see {escrowOf}) before handing the todo over.
+     *
+     * `auditor` may decrypt this escrow's amount and no other's; the zero address names nobody, and then
+     * only the creator and the beneficiary can. The ACL keeps that permission for as long as the
+     * ciphertext exists: an auditor cannot be changed or removed after the lock. Like the beneficiary,
+     * the auditor's address is public.
      */
     function lock(
         bytes32 todoRef,
         address beneficiary,
         externalEuint64 encAmount,
         bytes calldata inputProof,
-        uint64 deadline
+        uint64 deadline,
+        address auditor
     ) external {
         if (todoRef == bytes32(0)) revert ZeroTodoRef();
         if (beneficiary == address(0) || beneficiary == address(this)) revert InvalidBeneficiary(beneficiary);
@@ -126,6 +135,7 @@ contract ConfidentialTodoEscrow is ZamaEthereumConfig {
 
         // Recorded before the token is called, so the escrow already exists if anything re-enters.
         escrow.beneficiary = beneficiary;
+        escrow.auditor = auditor;
         escrow.deadline = deadline;
         escrow.status = Status.Locked;
 
@@ -140,10 +150,10 @@ contract ConfidentialTodoEscrow is ZamaEthereumConfig {
         FHE.allowThis(transferred);
         FHE.allow(transferred, msg.sender);
         FHE.allow(transferred, beneficiary);
-        FHE.allow(transferred, auditor);
+        if (auditor != address(0)) FHE.allow(transferred, auditor);
         escrow.amount = transferred;
 
-        emit Locked(msg.sender, todoRef, beneficiary, deadline);
+        emit Locked(msg.sender, todoRef, beneficiary, deadline, auditor);
     }
 
     /**
@@ -174,15 +184,16 @@ contract ConfidentialTodoEscrow is ZamaEthereumConfig {
      * @return deadline Once a block is later than this, the creator may take the amount back.
      * @return status None, Locked, Released or Refunded.
      * @return amount Handle of the locked amount. Stays decryptable by the creator, the beneficiary
-     * and the auditor after a release or refund, as a record of what was locked.
+     * and the auditor, if any, after a release or refund, as a record of what was locked.
+     * @return auditor Who else may decrypt the amount; the zero address when the creator named nobody.
      */
     function escrowOf(address creator, bytes32 todoRef)
         external
         view
-        returns (address beneficiary, uint64 deadline, Status status, euint64 amount)
+        returns (address beneficiary, uint64 deadline, Status status, euint64 amount, address auditor)
     {
         Escrow storage escrow = _escrows[creator][todoRef];
-        return (escrow.beneficiary, escrow.deadline, escrow.status, escrow.amount);
+        return (escrow.beneficiary, escrow.deadline, escrow.status, escrow.amount, escrow.auditor);
     }
 
     function _lockedEscrow(address creator, bytes32 todoRef) private view returns (Escrow storage escrow) {

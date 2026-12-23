@@ -11,8 +11,8 @@
  *
  * What it shows: the escrow, compiled as it would be deployed, moves cUSDC through the token's transfers
  * that take an input proof, with an empty proof, and the token and Zama's ACL as deployed on mainnet
- * accept that for a lock, a release and a refund. Afterwards the ACL lets the creator, the beneficiary,
- * the auditor and the escrow use the locked amount, and nobody else.
+ * accept that for a lock, a release and a refund. Afterwards the ACL lets the creator, the beneficiary
+ * and the escrow use the locked amount, and the auditor only where the lock named one, and nobody else.
  *
  * What it cannot show: amounts. Zama's coprocessors compute the ciphertexts and its KMS decrypts them,
  * off chain, and a fork has neither, so every amount here is a handle nobody can read. The Hardhat tests
@@ -171,7 +171,9 @@ async function main() {
   log(`Creator ${creator.address}, beneficiary ${beneficiary.address}, auditor ${auditor.address} (fresh addresses)`);
 
   const ready = await step("cUSDC and Zama's ACL on the fork", async () => {
-    const implementation = E.getAddress(E.dataSlice(await ethers.provider.getStorage(CUSDC, EIP1967_IMPLEMENTATION), 12));
+    const implementation = E.getAddress(
+      E.dataSlice(await ethers.provider.getStorage(CUSDC, EIP1967_IMPLEMENTATION), 12),
+    );
     const [name, symbol, decimals, underlying, rate] = await Promise.all([
       cusdc.name(),
       cusdc.symbol(),
@@ -194,10 +196,15 @@ async function main() {
 
   /** Gives `holder` USDC by writing its balance into the fork's state: nobody's real USDC moves. */
   async function fund(holder: HardhatEthersSigner, amount: bigint) {
-    const slot = E.keccak256(E.AbiCoder.defaultAbiCoder().encode(["address", "uint256"], [holder.address, USDC_BALANCES_SLOT]));
+    const slot = E.keccak256(
+      E.AbiCoder.defaultAbiCoder().encode(["address", "uint256"], [holder.address, USDC_BALANCES_SLOT]),
+    );
     const before: bigint = await usdcToken.balanceOf(holder.address);
     await network.provider.send("hardhat_setStorageAt", [USDC, slot, E.toBeHex(before + amount, 32)]);
-    check((await usdcToken.balanceOf(holder.address)) === before + amount, "USDC's balance slot is not where it was expected");
+    check(
+      (await usdcToken.balanceOf(holder.address)) === before + amount,
+      "USDC's balance slot is not where it was expected",
+    );
   }
 
   async function wrap(holder: HardhatEthersSigner, amount: bigint): Promise<Done> {
@@ -209,30 +216,40 @@ async function main() {
     return { gas: wrapped, detail: [`approve ${approve.toLocaleString("en-US")} gas`, `balance handle ${handle}`] };
   }
 
-  /** Locks the creator's whole cUSDC balance as an existing handle, without a proof. */
-  async function lockBalance(ref: string, deadline: number): Promise<Done> {
+  /**
+   * Locks the creator's whole cUSDC balance as an existing handle, without a proof, naming `named` as the
+   * escrow's auditor, or nobody for the zero address.
+   */
+  async function lockBalance(ref: string, deadline: number, named: string): Promise<Done> {
     const handle: string = await cusdc.confidentialBalanceOf(creator.address);
     const allowGas = await gasOf(signed(acl, creator).allow(handle, escrowAddress));
-    const gas = await gasOf(escrow!.connect(creator).lock(ref, beneficiary.address, handle, "0x", deadline));
-    const { status, amount } = await escrow!.escrowOf(creator.address, ref);
+    const gas = await gasOf(escrow!.connect(creator).lock(ref, beneficiary.address, handle, "0x", deadline, named));
+    const { status, amount, auditor: recorded } = await escrow!.escrowOf(creator.address, ref);
     check(STATUS[Number(status)] === "Locked", `escrowOf says ${STATUS[Number(status)]}`);
     check(amount !== E.ZeroHash, "the escrow stored no amount handle");
-    for (const [who, account] of [
+    check(recorded === named, `escrowOf names ${recorded} as the auditor, not ${named}`);
+    const readers: (readonly [string, string])[] = [
       ["escrow", escrowAddress],
       ["creator", creator.address],
       ["beneficiary", beneficiary.address],
-      ["auditor", auditor.address],
-    ] as const) {
+    ];
+    if (named !== E.ZeroAddress) readers.push(["auditor", named]);
+    for (const [who, account] of readers) {
       check(await acl.isAllowed(amount, account), `the ACL does not let the ${who} use the locked amount`);
     }
-    check(!(await acl.isAllowed(amount, stranger.address)), "the ACL lets a stranger use the locked amount");
+    const strangers = named === E.ZeroAddress ? [stranger.address, auditor.address] : [stranger.address];
+    for (const account of strangers) {
+      check(!(await acl.isAllowed(amount, account)), `the ACL lets ${account} use the locked amount`);
+    }
     check((await cusdc.confidentialBalanceOf(escrowAddress)) !== E.ZeroHash, "the escrow holds no cUSDC balance");
     return {
       gas,
       detail: [
         `ACL.allow(balance, escrow) ${allowGas.toLocaleString("en-US")} gas`,
         `amount handle ${amount}`,
-        "the ACL lets the escrow, creator, beneficiary and auditor use it, and not a stranger",
+        named === E.ZeroAddress
+          ? "the ACL lets the escrow, creator and beneficiary use it, not the other lock's auditor nor a stranger"
+          : "the ACL lets the escrow, creator, beneficiary and auditor use it, and not a stranger",
       ],
     };
   }
@@ -244,7 +261,7 @@ async function main() {
 
   const deployed = await step("deploy the escrow for cUSDC", async () => {
     const factory = await ethers.getContractFactory("ConfidentialTodoEscrow", deployer);
-    escrow = (await factory.deploy(CUSDC, auditor.address)) as unknown as ConfidentialTodoEscrow;
+    escrow = (await factory.deploy(CUSDC)) as unknown as ConfidentialTodoEscrow;
     const receipt = await escrow.deploymentTransaction()!.wait();
     escrowAddress = await escrow.getAddress();
     const protocol = await (escrow as unknown as Contract).confidentialProtocolId?.().catch(() => undefined);
@@ -263,8 +280,8 @@ async function main() {
 
   const released = todoRef("fork-release");
   const locked = await step(
-    "lock the balance without a proof",
-    async () => lockBalance(released, (await time.latest()) + 7 * DAY),
+    "lock the balance without a proof, auditor named",
+    async () => lockBalance(released, (await time.latest()) + 7 * DAY, auditor.address),
     escrow,
   );
   if (locked) {
@@ -289,10 +306,10 @@ async function main() {
     const refunded = todoRef("fork-refund");
     let deadline = 0;
     const lockedAgain = await step(
-      "lock the balance without a proof, deadline in one day",
+      "lock the balance without a proof, no auditor, 1 day",
       async () => {
         deadline = (await time.latest()) + DAY;
-        return lockBalance(refunded, deadline);
+        return lockBalance(refunded, deadline, E.ZeroAddress);
       },
       escrow,
     );
@@ -340,7 +357,8 @@ main()
   .finally(() => {
     log("\nstep                                                      result         gas");
     for (const { step, outcome, gas } of rows) {
-      log(`${step.padEnd(56)}  ${outcome.padEnd(6)} ${gas === undefined ? "" : gas.toLocaleString("en-US").padStart(11)}`);
+      const used = gas === undefined ? "" : gas.toLocaleString("en-US").padStart(11);
+      log(`${step.padEnd(56)}  ${outcome.padEnd(6)} ${used}`);
     }
     const failed = rows.filter((row) => row.outcome === "FAIL").length;
     const ok = rows.filter((row) => row.outcome === "ok").length;

@@ -8,7 +8,7 @@
  *
  *   SEPOLIA_RPC_URL=https://...  # required, never printed
  *   DEPLOYER_PRIVATE_KEY=0x...   # full run only: the creator. The dry run never reads it.
- *   ESCROW_ADDRESS=0x...         # optional, defaults to the deployment recorded in README.md
+ *   ESCROW_ADDRESS=0x...         # required until a deployment of this source is recorded in DEFAULT_ESCROW
  *   SMOKE_AMOUNT=1               # optional, in cUSDTMock with up to 6 decimals, default 1
  *   SMOKE_REFUND=1               # optional, full run: also lock with a 90 s deadline and refund
  *   SMOKE_DEBUG=1                # optional: SDK diagnostics, and @fhevm/sdk's own trace of each relayer request
@@ -16,6 +16,9 @@
  * The dry run checks the chain, the escrow and its token, encrypts SMOKE_AMOUNT for (escrow, a random
  * address) through the relayer, simulates the lock that input makes (eth_call), public-decrypts an amount
  * cUSDTMock published for decryption, and prints the plan of the full run.
+ *
+ * Every lock names no auditor (the zero address), the default planned for the app's lock form; escrowOf must
+ * say so.
  *
  * The full run's beneficiary is a wallet made in memory for the run. It only signs decryption requests, so
  * it needs no ETH. Its key is never printed and is gone when the run ends, with what it received.
@@ -48,6 +51,7 @@ import {
   parseUnits,
   randomBytes,
   Wallet,
+  ZeroAddress,
   ZeroHash,
   type ContractTransactionReceipt,
   type ContractTransactionResponse,
@@ -58,7 +62,10 @@ import { network } from "hardhat";
 
 import { ConfidentialTodoEscrow__factory, type ConfidentialTodoEscrow } from "../types";
 
-const DEFAULT_ESCROW = "0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429";
+// The deployment recorded in README.md, once there is one of this source. The one of 2026-09-16
+// (0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429) runs the earlier source, whose `lock` takes no auditor, so this
+// script cannot drive it.
+const DEFAULT_ESCROW = "";
 const SEPOLIA_CHAIN_ID = 11155111n;
 // ZamaConfig's confidential protocol id for Zama's testnet.
 const ZAMA_TESTNET_PROTOCOL_ID = 10001n;
@@ -156,7 +163,6 @@ type Context = {
   runLabel: string;
   escrowAddress: string;
   escrow: ConfidentialTodoEscrow;
-  auditor: string;
   tokenAddress: string;
   token: Contract;
   symbol: string;
@@ -548,6 +554,9 @@ async function expectEscrow(
     if (getAddress(escrow.beneficiary) !== getAddress(beneficiary)) {
       throw new Error(`the beneficiary is ${escrow.beneficiary}, not ${beneficiary}`);
     }
+    if (escrow.auditor !== ZeroAddress) {
+      throw new Error(`the escrow names ${escrow.auditor} as its auditor, not nobody`);
+    }
     return { value: escrow.amount, detail: `amount handle ${escrow.amount}` };
   });
 }
@@ -592,7 +601,7 @@ async function lock(
     const deadline = (await latestTimestamp(ctx)) + duration;
     const escrow = ctx.escrow.connect(creator);
     const { receipt, tx } = await transact(
-      () => escrow.lock(ref, beneficiary, input.encryptedValues[0], input.inputProof, deadline),
+      () => escrow.lock(ref, beneficiary, input.encryptedValues[0], input.inputProof, deadline, ZeroAddress),
       CONFIRMATIONS_BEFORE_DECRYPT,
     );
     if (!hasEvent(ctx, receipt, "Locked")) throw new StepFailure("the receipt has no Locked event", undefined, tx);
@@ -685,6 +694,7 @@ async function dryRun(ctx: Context) {
           input.encryptedValues[0],
           input.inputProof,
           deadline,
+          ZeroAddress,
           {
             from: stranger,
           },
@@ -746,8 +756,8 @@ Plan of the full run, npm run smoke:sepolia
   beneficiary  a wallet made in memory: signs decryption requests only, needs no ETH, key never printed
   1 fund       decrypt the creator's ${ctx.symbol}; below ${ctx.refund ? `2 x ${amount}` : amount}: mint ${ctx.underlyingSymbol}, approve, wrap
   2 operator   setOperator(escrow, now + 1 h)
-  3 lock       encrypt ${amount} for (escrow, creator), lock it under a fresh todoRef until now + 1 day
-  4 check      escrowOf shows Locked; the amount decrypts to ${amount} for the creator and for the beneficiary
+  3 lock       encrypt ${amount} for (escrow, creator), lock it under a fresh todoRef until now + 1 day, no auditor
+  4 check      escrowOf shows Locked, no auditor; the amount decrypts to ${amount} for the creator and the beneficiary
   5 shortfall  lock ${tokens(ctx, MAX_UINT64)} under a second todoRef: it goes through and decrypts to 0
   6 release    release the first lock; escrowOf shows Released; the beneficiary's balance decrypts to ${amount}
   7 refund     ${ctx.refund ? "included" : "only with SMOKE_REFUND=1"}: lock with a 90 s deadline, wait, refund; the creator's balance rises by ${amount}
@@ -831,7 +841,7 @@ async function fullRun(ctx: Context) {
     return {
       value: true,
       detail: [
-        `creator ${creator.address}, ${formatEther(startBalance)} ETH${creator.address === ctx.auditor ? ", also the escrow's auditor" : ""}`,
+        `creator ${creator.address}, ${formatEther(startBalance)} ETH`,
         `beneficiary ${beneficiary.address}, made for this run`,
       ],
     };
@@ -1024,6 +1034,11 @@ function flag(name: string): boolean {
 
 function addressFromEnv(name: string, fallback: string): string {
   const raw = process.env[name]?.trim() || fallback;
+  if (!raw) {
+    throw new Error(
+      `${name} is required: no deployment of this source is recorded yet (README.md, "Record the deployment").`,
+    );
+  }
   if (!isAddress(raw)) throw new Error(`${name} is not an address: ${raw}`);
   return getAddress(raw);
 }
@@ -1083,11 +1098,7 @@ async function main() {
   const found = await step("escrow and token", async () => {
     if ((await provider.getCode(escrowAddress)) === "0x") throw new Error(`There is no contract at ${escrowAddress}.`);
     const escrow = ConfidentialTodoEscrow__factory.connect(escrowAddress, provider);
-    const [tokenAddress, auditor, protocolId] = await Promise.all([
-      escrow.token(),
-      escrow.auditor(),
-      escrow.confidentialProtocolId(),
-    ]);
+    const [tokenAddress, protocolId] = await Promise.all([escrow.token(), escrow.confidentialProtocolId()]);
     if (protocolId !== ZAMA_TESTNET_PROTOCOL_ID) {
       throw new Error(`confidentialProtocolId() is ${protocolId}, not ${ZAMA_TESTNET_PROTOCOL_ID}.`);
     }
@@ -1114,7 +1125,6 @@ async function main() {
     return {
       value: {
         escrow,
-        auditor: getAddress(auditor),
         tokenAddress: getAddress(tokenAddress),
         token,
         symbol: String(symbol),
@@ -1127,7 +1137,7 @@ async function main() {
         mintCap: BigInt(mintCapTokens) * 10n ** BigInt(underlyingDecimals),
       },
       detail: [
-        `escrow ${escrowAddress}, auditor ${auditor}`,
+        `escrow ${escrowAddress}`,
         `token ${tokenAddress}, ${name} (${symbol}), ${decimals} decimals, rate ${rate}, not paused, ` +
           `observers: ${observers.length ? observers.join(", ") : "none"}`,
         `underlying ${underlyingAddress}, ${underlyingName} (${underlyingSymbol}), ${underlyingDecimals} decimals, ` +
