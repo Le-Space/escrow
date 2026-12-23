@@ -1,0 +1,44 @@
+# Compiles the contracts, checks the TypeScript and runs the Hardhat tests on
+# every pull request and on main. The tests run on the in-process Hardhat
+# network in FHEVM mock mode: they need no key, no RPC endpoint and no secret,
+# and this workflow is given none.
+name: Contracts
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Compile, typecheck, test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # Actions are pinned to a commit, not a tag: a tag can be moved.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci --no-audit --no-fund
+
+      # `typecheck` compiles first, so it also generates the typechain types the
+      # tests import.
+      - name: Compile and typecheck
+        run: npm run typecheck
+
+      - name: Hardhat tests (FHEVM mock mode)
+        run: npm test
