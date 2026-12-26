@@ -4,8 +4,9 @@ The escrow half of [de2do](https://github.com/NiKrause/de2do), with the amount k
 Zama FHEVM ([NiKrause/simple-todo#378](https://github.com/NiKrause/simple-todo/issues/378), part of
 the `escrow01` chapter, [NiKrause/simple-todo#382](https://github.com/NiKrause/simple-todo/issues/382),
 from before the repository moved to Le-Space). Alice locks a budget for a
-todo she delegated to Bob, and releases it when he is done, or takes it back after a deadline. The
-budget is an ERC-7984 confidential token, such as Zama's cUSDT, and its amount stays encrypted:
+todo she delegated to Bob, and releases it when he is done, or takes it back after a deadline. If she
+names a mediator, Bob can contest instead of waiting, and the mediator decides: all to Bob or all back
+to Alice. The budget is an ERC-7984 confidential token, such as Zama's cUSDT, and its amount stays encrypted:
 Alice, Bob and, if Alice names one for that lock, an auditor can decrypt it, nobody else (with one
 token-side exception, see [Who can decrypt](#who-can-decrypt)).
 
@@ -36,14 +37,20 @@ it finds the FHEVM host contracts by chain id (Ethereum, Sepolia, local Hardhat)
 | Function | Who | What |
 | --- | --- | --- |
 | `constructor(IERC7984 token)` | deployer | Reverts unless `token` declares ERC-7984 through ERC-165, in the interface of OpenZeppelin's confidential contracts 0.5 (`0x4958f2a4`) or 0.6 (`0x2f40018a`). The token is immutable. |
-| `lock(bytes32 todoRef, address beneficiary, externalEuint64 encAmount, bytes inputProof, uint64 deadline, address auditor)` | creator | Pulls the amount from the caller with `confidentialTransferFrom` and stores the handle of what actually arrived. `auditor` may decrypt it too; the zero address names nobody. |
-| `release(bytes32 todoRef)` | creator | Sends the locked amount to the beneficiary with `confidentialTransfer`. Any time while locked. |
-| `refund(bytes32 todoRef)` | creator | Sends it back to the creator, from the first block after `deadline`. |
-| `escrowOf(address creator, bytes32 todoRef)` | anyone | `(beneficiary, deadline, status, amount, auditor)`; `amount` is a handle, `auditor` the zero address when the creator named nobody. |
+| `lock(bytes32 todoRef, address beneficiary, externalEuint64 encAmount, bytes inputProof, uint64 deadline, address auditor, address mediator, uint32 mediatorPeriod)` | creator | Pulls the amount from the caller with `confidentialTransferFrom` and stores the handle of what actually arrived. `auditor` may decrypt it too; `mediator` decides a contest within `mediatorPeriod` seconds, 7 to 90 days. The zero address names nobody, with a period of 0. |
+| `release(bytes32 todoRef)` | creator | Sends the locked amount to the beneficiary with `confidentialTransfer`. Any time while the escrow holds it, also during a dispute, which ends it. |
+| `refund(bytes32 todoRef)` | creator | Sends it back to the creator, from the first block after `deadline`; not while contested. |
+| `contest(address creator, bytes32 todoRef)` | beneficiary | Only with a mediator, once, until `deadline`. Stops the refund and starts the mediator's period. |
+| `resolve(address creator, bytes32 todoRef, bool toBeneficiary)` | mediator | Everything to the beneficiary or everything back to the creator, while contested and until `decideBy`. |
+| `claim(address creator, bytes32 todoRef)` | beneficiary | Pays the beneficiary from the first block after `decideBy`, when the mediator has not decided. |
+| `escrowOf(address creator, bytes32 todoRef)` | anyone | `(beneficiary, deadline, status, amount, auditor, mediator, mediatorPeriod, decideBy)`; `amount` is a handle, `auditor` and `mediator` the zero address when the creator named nobody, `decideBy` 0 until a contest. |
 
-Events `Locked(creator, todoRef, beneficiary, deadline, auditor)`, `Released(creator, todoRef, beneficiary)`
-and `Refunded(creator, todoRef)` carry no amounts and no amount handles. There is no owner and, for
-now, no fee.
+Events `Locked(creator, todoRef, beneficiary, deadline, auditor, mediator, mediatorPeriod)`,
+`Released(creator, todoRef, beneficiary)`, `Refunded(creator, todoRef)`, `Contested(creator, todoRef,
+decideBy)` and `Resolved(creator, todoRef, mediator, toBeneficiary)` carry no amounts and no amount
+handles. `Released` marks every payment to the beneficiary and `Refunded` every payment back to the
+creator, whoever made it; `Resolved` comes right before one of them when the mediator decided. There is
+no owner and, for now, no fee.
 
 A lock, as a client does it:
 
@@ -62,7 +69,8 @@ A lock, as a client does it:
 4. Decrypt the stored amount. An ERC-7984 transfer from a balance that is too low does not revert;
    it moves an encrypted 0, and the escrow stores that 0. On-chain the two look the same.
 5. `release(todoRef)` when the todo is done, or `refund(todoRef)` after the deadline. Both are
-   one-shot: a closed escrow cannot be released, refunded or locked again.
+   one-shot: a closed escrow cannot be released, refunded or locked again. With a mediator, the
+   beneficiary may contest first; see [Dispute](#dispute).
 
 With an empty `inputProof`, `FHE.fromExternal` takes `encAmount` as an existing handle, provided the
 caller may use it; the escrow must be allowed on it too. In practice that lets a creator lock the
@@ -97,13 +105,35 @@ form is gone. A 0.6 token also reports a new ERC-165 id, `0x2f40018a` instead of
 constructor accepts either; without that, a new escrow could not be deployed for a token upgraded to
 0.6. An escrow already deployed checks nothing after its constructor.
 
+### Dispute
+
+A creator who names a mediator at lock gives the beneficiary a way to act when she does not release:
+
+1. Until the lock's deadline, the beneficiary may `contest`. That stops the refund. The mediator now
+   has `mediatorPeriod` to decide, counted from the contest; `decideBy` in `escrowOf` and the
+   `Contested` event say until when.
+2. The mediator calls `resolve` with one of two outcomes: everything to the beneficiary, or everything
+   back to the creator. There is no split. Parties who agree on one settle outside the contract.
+3. If the mediator has not decided by `decideBy`, the beneficiary may `claim` the amount. The creator
+   chose the mediator and bears its silence. This holds even if the work was never delivered.
+4. The creator may still `release` at any time during the dispute, which ends it.
+
+Without a mediator an escrow cannot be contested; otherwise contesting alone would pay the
+beneficiary once the period ran out. The mediator is named by the parties: an account, a Safe or
+another contract. Neither party can be the mediator, and who else is behind the address the contract
+does not check. The period is chosen per lock, between 7 and 90 days (`MIN_MEDIATOR_PERIOD`,
+`MAX_MEDIATOR_PERIOD`): shorter leaves no time to hear both sides, longer keeps the beneficiary
+waiting. The mediator gets no access to the amount; a creator who wants it to read along names it as
+auditor too. Mediator, period, the contest and the outcome are all public.
+
 ### `todoRef`
 
 Compute it off-chain as a salted hash, e.g. `keccak256(abi.encode(todoId, salt))` with 32 random
 bytes of salt kept with the todo and shared with the beneficiary. A plain todo id would let anyone
 who knows it find the escrow. Escrows are keyed by creator and `todoRef` together: that is what makes
-`release` and `refund` creator-only, and why nobody can block a creator's reference by locking under
-it first. Each reference is used once per creator; after a release or refund, lock under a new salt.
+`release` and `refund` creator-only (`contest`, `resolve` and `claim` take the creator as an argument
+and check their caller against the escrow), and why nobody can block a creator's reference by locking
+under it first. Each reference is used once per creator; after a release or refund, lock under a new salt.
 
 ### Who can decrypt
 
@@ -117,7 +147,8 @@ The auditor belongs to one lock. An auditor named on one escrow cannot read anot
 the zero address names nobody, so then only the two parties can. The ACL cannot take a permission
 back: once named, an auditor can read that amount for as long as the ciphertext exists, and cannot be
 changed or removed. Its address is public, in the `Locked` event and in `escrowOf`, so the
-beneficiary can see who it is before starting the work. The contract has no auditor of its own. The
+beneficiary can see who it is before starting the work. A mediator is not an auditor: naming one grants
+it nothing on the amount. The contract has no auditor of its own. The
 Sepolia deployment of 2026-09-16 still runs the earlier source, which took one auditor in its
 constructor and allowed it every amount ever locked there.
 
@@ -147,11 +178,13 @@ User operations bundled into one transaction (an ERC-4337 bundle, a batched call
 
 ### What stays public
 
-- Who locks, for whom, with which auditor, when, the deadline, which function was called and the
-  todo reference.
+- Who locks, for whom, with which auditor and mediator, when, the deadline, the mediator's period,
+  whether the escrow was contested, until when the mediator may decide, how it ended, which function
+  was called and the todo reference.
 - The amount at the boundary where USDT is wrapped into or unwrapped out of the confidential token.
-- Nothing forces a release: it stays the creator's decision, and the beneficiary has no on-chain
-  claim, as in de2do.
+- Without a mediator nothing forces a release: it stays the creator's decision, and the beneficiary
+  has no on-chain claim, as in de2do. With one, the beneficiary's claim comes only from the mediator's
+  silence after a contest.
 - Decryption trusts Zama's threshold KMS.
 
 ## Toolchain
@@ -281,10 +314,11 @@ deployment below runs an earlier source, whose `lock` the scripts of this one ca
 | Auditor | `0xd81Ad65eF9DdBC6Cf1A81FF2EF21B372EFBf4621`, the deployer's own address, fixed in the constructor of that earlier source for every lock. |
 | Source | Verified on [Etherscan](https://sepolia.etherscan.io/address/0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429#code) and [Sourcify](https://repo.sourcify.dev/11155111/0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429), and shown as verified on [Blockscout](https://eth-sepolia.blockscout.com/address/0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429?tab=contract) (2026-09-16, see [Verify the source](#verify-the-source)) |
 
-This deployment runs the contract as it was before two changes: the escrow moved to the token's
-transfers that take an input proof ([Which token calls](#which-token-calls)), and the auditor moved
-from the constructor to `lock` ([Who can decrypt](#who-can-decrypt)). It still calls the bare-handle
-transfers, which cUSDTMock has, and allows one auditor every amount. Until it is redeployed, the
+This deployment runs the contract as it was before three changes: the escrow moved to the token's
+transfers that take an input proof ([Which token calls](#which-token-calls)), the auditor moved
+from the constructor to `lock` ([Who can decrypt](#who-can-decrypt)), and a lock may name a mediator
+([Dispute](#dispute)). It still calls the bare-handle transfers, which cUSDTMock has, allows one
+auditor every amount and has no dispute. Until it is redeployed, the
 comparison below holds for that earlier source, the contract as of commit `5619536` (2026-09-16), not
 for this directory's build.
 
@@ -378,7 +412,9 @@ SMOKE_REFUND=1 npm run smoke:sepolia   # also a refund, a few minutes longer
 ```
 
 It needs `DEPLOYER_PRIVATE_KEY` with Sepolia ETH; that account is the creator. Every lock names no
-auditor, the default planned for the app's lock form. The beneficiary is a wallet made in memory for
+auditor and no mediator, the default planned for the app's lock form. A dispute is not part of the
+smoke test: it needs a mediator with gas and at least seven days. The Hardhat tests and the
+[mainnet fork run](#mainnet-fork-run) cover it. The beneficiary is a wallet made in memory for
 the run. It only signs decryption
 requests, needs no ETH, and its key is never printed.
 
@@ -386,8 +422,8 @@ requests, needs no ETH, and its key is never printed.
 | --- | --- | --- |
 | 1. Fund | Decrypts the creator's cUSDTMock balance. Below `SMOKE_AMOUNT` (twice that with `SMOKE_REFUND`) it mints USDTMock, approves cUSDTMock (a non-zero allowance goes to 0 first, USDT's rule) and wraps. | The transactions are mined. |
 | 2. Operator | `setOperator(escrow, now + 1 h)` | `isOperator(creator, escrow)` |
-| 3. Lock | Encrypts `SMOKE_AMOUNT` for (escrow, creator) and locks it for the beneficiary under `keccak256(abi.encode("smoke-<timestamp>", salt))`, deadline in one day, no auditor. | `Locked` is emitted. |
-| 4. Check | `escrowOf`, then user decryption of the amount as creator and as beneficiary, each with its own EIP-712 permit. | Status `Locked`, no auditor; both decrypt to `SMOKE_AMOUNT`. |
+| 3. Lock | Encrypts `SMOKE_AMOUNT` for (escrow, creator) and locks it for the beneficiary under `keccak256(abi.encode("smoke-<timestamp>", salt))`, deadline in one day, no auditor, no mediator. | `Locked` is emitted. |
+| 4. Check | `escrowOf`, then user decryption of the amount as creator and as beneficiary, each with its own EIP-712 permit. | Status `Locked`, no auditor, no mediator; both decrypt to `SMOKE_AMOUNT`. |
 | 5. Shortfall | Locks 2^64 - 1, more than any balance, under a second `todoRef`. | The lock goes through, and its amount decrypts to 0. |
 | 6. Release | Releases the first lock; `escrowOf`; the beneficiary decrypts its cUSDTMock balance. | Status `Released`; the balance decrypts to `SMOKE_AMOUNT`. |
 | 7. Refund | Only with `SMOKE_REFUND=1`: locks with a 90 s deadline, decrypts the lock and the creator's balance, waits for a block past the deadline, refunds. | Status `Refunded`; the balance rose by `SMOKE_AMOUNT`. |
@@ -502,6 +538,9 @@ need a newer `@fhevm/solidity` and SDK:
 - An auditor named at lock can decrypt that escrow's amount for as long as the ciphertext exists. A
   leaked auditor key cannot be rotated and the permission cannot be taken back, so name nobody when
   nobody needs to read along.
+- A mediator decides alone, and its silence pays the beneficiary. A lost mediator key, or a mediator
+  that stops answering, ends every contested escrow it holds in the beneficiary's favour. The contract
+  cannot replace a mediator.
 - A failed decryption on Sepolia is not necessarily this contract; see
   [Troubleshooting](#troubleshooting).
 
@@ -526,11 +565,14 @@ first and then runs with `--no-compile`, because the FHEVM plugin's compile hook
 and the fork keeps mainnet's chain id 1 so that `ZamaEthereumConfig` points the escrow at Zama's host
 contracts on mainnet.
 
-The run gives a fresh address 150 USDC by writing its balance into USDC's storage on the fork, wraps
-it into cUSDC, deploys the escrow, makes it an operator, locks the whole cUSDC balance as an existing
-handle without a proof and with an auditor, releases it, locks again without an auditor and refunds
-after the deadline, with a refund before the deadline refused in between. After each lock it asks
-Zama's ACL who may use the locked amount.
+The run gives a fresh address 210 USDC by writing its balance into USDC's storage on the fork, wraps
+it into cUSDC, deploys the escrow and makes it an operator. Then it takes every way out of an escrow,
+each time locking the whole cUSDC balance as an existing handle without a proof: a lock with an
+auditor, released; a lock without, refunded after the deadline, with a refund before it refused; and
+three locks with a mediator, each contested by the beneficiary. The mediator decides the first for the
+beneficiary and, after the deadline, when the creator's refund is refused, the second for the creator.
+It lets the third lapse, a claim before that and a decision after it are refused, and the beneficiary
+claims. After each lock it asks Zama's ACL who may use the locked amount.
 Every account in the run is a fresh address that the fork impersonates, so nothing is signed and no
 account brings state from mainnet. Hardhat's well-known test accounts have public keys: anyone can send
 them tokens on mainnet, and a fork inherits what they hold (on 2026-12-23 the first four held
@@ -543,38 +585,51 @@ does not depend on the base fee.
 
 What it shows: the escrow, compiled as it would be deployed, works with the cUSDC implementation and
 the ACL and executor as they are deployed on mainnet. The token takes the escrow's empty-proof transfers
-for a lock, a release and a refund, and the ACL lets the escrow, the creator and the beneficiary use
-each locked amount, the auditor only where the lock named one, and nobody else.
+for a lock, a release, a refund, a mediator's decision either way and a claim, and the ACL lets the
+escrow, the creator and the beneficiary use each locked amount, the auditor only where the lock named
+one, and nobody else, the mediator included.
 
 What it cannot show: amounts. Zama's coprocessors compute the ciphertexts and its KMS decrypts them, off
 chain, and a fork has neither, so every amount in the run is a handle nobody can read. The Hardhat tests
 check the amounts in FHEVM mock mode, and the [Sepolia smoke test](#smoke-test) decrypts them on a real
 network. Nor can the run lock a freshly encrypted amount: an input proof comes from Zama's relayer.
 
-### Run of 2026-12-23
+### Run of 2026-12-26
 
-Mainnet block 26693414, read through publicnode, Hardhat 2.28.6 with its default hardfork, Osaka, the
-one mainnet runs. Gas includes the token's share; a hardfork that reprices gas changes these figures. An
-earlier run the same day, through cloudflare-eth.com on block 26693266, gave the same figures.
+Mainnet block 26713870, read through cloudflare-eth.com (publicnode did not resolve that morning),
+Hardhat 2.28.6 with its default hardfork, Osaka, the one mainnet runs. Gas includes the token's share; a
+hardfork that reprices gas changes these figures. Each `ACL.allow(balance, escrow)` before a lock took
+58,400 gas, each `approve` before a wrap 55,558 or 55,570.
 
 | Step | Result | Gas |
 | --- | --- | ---: |
 | cUSDC and Zama's ACL on the fork | ok | |
-| wrap 100 USDC into cUSDC (after `approve`, 55,558) | ok | 392,150 |
-| deploy the escrow for cUSDC | ok | 978,372 |
+| wrap 100 USDC into cUSDC | ok | 392,150 |
+| deploy the escrow for cUSDC | ok | 1,456,674 |
 | `setOperator(escrow, now + 1 h)` | ok | 51,129 |
-| lock the balance without a proof, auditor named (after `ACL.allow(balance, escrow)`, 58,400) | ok | 572,399 |
-| release to the beneficiary | ok | 441,294 |
+| lock the balance without a proof, auditor named | ok | 573,378 |
+| release to the beneficiary | ok | 441,364 |
 | wrap 50 more USDC | ok | 366,761 |
-| lock the balance without a proof, no auditor, deadline in one day | ok | 520,441 |
+| lock the balance without a proof, no auditor, deadline in one day | ok | 521,420 |
 | refund before the deadline is refused (`DeadlineNotReached`) | ok | |
-| refund after the deadline | ok | 413,442 |
+| wrap 30, 20 and 10 more USDC, before each of the next three locks | ok | 366,749 to 366,761 |
+| lock the balance without a proof, mediator named, no auditor, 7-day period (each of three) | ok | 544,054 |
+| contest, by the beneficiary (each of three) | ok | 37,723 |
+| the mediator decides for the beneficiary | ok | 421,221 |
+| refund after the deadline | ok | 413,621 |
+| refund of a contested escrow is refused (`EscrowContested`) | ok | |
+| the mediator decides for the creator | ok | 418,585 |
+| claim before the mediator's period is over is refused (`MediatorPeriodNotOver`) | ok | |
+| a decision after the mediator's period is refused (`MediatorPeriodOver`) | ok | |
+| claim by the beneficiary after the mediator's silence | ok | 418,687 |
 | lock a freshly encrypted amount | skipped | |
 
-Before the auditor moved to `lock`, the same run on block 26693405 locked for 549,290 and 523,889 gas,
-with the constructor's auditor, and deployed for 965,224. Step for step, a lock that names an auditor
-now costs about 23,000 gas more, for one more storage slot, and a lock that names nobody about 3,400
-less: it writes that slot too, but skips the ACL grant, which costs about 52,000.
+Against the run of 2026-12-23 before the mediator (block 26693414), a lock without a mediator costs
+about 1,000 gas more, for the longer argument list and its checks; a lock that names a mediator about
+22,600 more again, for one more storage slot; the deployment 478,000 more, for the larger contract. A
+payment costs 413,000 to 421,000 gas whichever function makes it. The release cost 20,000 more because
+it was the first payment to the beneficiary, whose balance slot was still empty. A contest moves no
+money and computes nothing encrypted: 37,723 gas.
 
 The token read on that block: "Confidential USDC" (cUSDC), 6 decimals, rate 1, wrapping USDC
 `0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`; proxy `0xe978F22157048E5DB8E5d07971376e86671672B2`,

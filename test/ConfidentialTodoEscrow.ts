@@ -8,7 +8,7 @@ import { ethers, fhevm } from "hardhat";
 import type { ConfidentialTodoEscrow, ConfidentialTokenNextMock, ConfidentialUSDTMock, USDTMock } from "../types";
 
 // ConfidentialTodoEscrow.Status
-const Status = { None: 0n, Locked: 1n, Released: 2n, Refunded: 3n };
+const Status = { None: 0n, Locked: 1n, Released: 2n, Refunded: 3n, Contested: 4n };
 
 const DAY = 24 * 60 * 60;
 
@@ -42,6 +42,7 @@ describe("ConfidentialTodoEscrow", function () {
   let bob: HardhatEthersSigner; // the todo is delegated to him
   let auditor: HardhatEthersSigner; // named as auditor at lock, unless a test names someone else or nobody
   let mallory: HardhatEthersSigner; // everyone else
+  let mediator: HardhatEthersSigner; // named as mediator at lock where a test says so
 
   let usdtMock: USDTMock;
   let cusdt: ConfidentialUSDTMock;
@@ -58,7 +59,7 @@ describe("ConfidentialTodoEscrow", function () {
   }
 
   before(async function () {
-    [deployer, alice, bob, auditor, mallory] = await ethers.getSigners();
+    [deployer, alice, bob, auditor, mallory, mediator] = await ethers.getSigners();
   });
 
   beforeEach(async function () {
@@ -104,9 +105,25 @@ describe("ConfidentialTodoEscrow", function () {
     amount: bigint,
     deadline: number,
     named: string = auditor.address,
+    mediatorAddress: string = ethers.ZeroAddress,
+    mediatorPeriod: number = 0,
   ): Promise<ContractTransactionReceipt> {
     const input = await fhevm.createEncryptedInput(escrowAddress, creator.address).add64(amount).encrypt();
-    return mined(escrow.connect(creator).lock(ref, beneficiary, input.handles[0], input.inputProof, deadline, named));
+    return mined(
+      escrow
+        .connect(creator)
+        .lock(ref, beneficiary, input.handles[0], input.inputProof, deadline, named, mediatorAddress, mediatorPeriod),
+    );
+  }
+
+  /** Alice locks `amount` for Bob with `mediator` named, as the dispute tests do. */
+  async function lockMediated(
+    ref: string,
+    amount: bigint,
+    deadline: number,
+    period: number = 30 * DAY,
+  ): Promise<ContractTransactionReceipt> {
+    return lock(alice, ref, bob.address, amount, deadline, auditor.address, mediator.address, period);
   }
 
   async function deadlineIn(seconds: number): Promise<number> {
@@ -147,11 +164,14 @@ describe("ConfidentialTodoEscrow", function () {
     record("lock", lockReceipt);
     await expect(lockReceipt)
       .to.emit(escrow, "Locked")
-      .withArgs(alice.address, ref, bob.address, deadline, auditor.address);
+      .withArgs(alice.address, ref, bob.address, deadline, auditor.address, ethers.ZeroAddress, 0);
 
     const locked = await escrow.escrowOf(alice.address, ref);
     expect(locked.beneficiary).to.equal(bob.address);
     expect(locked.auditor).to.equal(auditor.address);
+    expect(locked.mediator).to.equal(ethers.ZeroAddress);
+    expect(locked.mediatorPeriod).to.equal(0n);
+    expect(locked.decideBy).to.equal(0n);
     expect(locked.deadline).to.equal(BigInt(deadline));
     expect(locked.status).to.equal(Status.Locked);
     expect(await lockedAmount(alice, ref, alice)).to.equal(usdt(250));
@@ -226,7 +246,7 @@ describe("ConfidentialTodoEscrow", function () {
     record("lock (no auditor)", receipt);
     await expect(receipt)
       .to.emit(escrow, "Locked")
-      .withArgs(alice.address, ref, bob.address, deadline, ethers.ZeroAddress);
+      .withArgs(alice.address, ref, bob.address, deadline, ethers.ZeroAddress, ethers.ZeroAddress, 0);
     expect((await escrow.escrowOf(alice.address, ref)).auditor).to.equal(ethers.ZeroAddress);
 
     expect(await lockedAmount(alice, ref, alice)).to.equal(usdt(42));
@@ -373,7 +393,16 @@ describe("ConfidentialTodoEscrow", function () {
     const relock = async () =>
       escrow
         .connect(alice)
-        .lock(ref, bob.address, input.handles[0], input.inputProof, await deadlineIn(7 * DAY), auditor.address);
+        .lock(
+          ref,
+          bob.address,
+          input.handles[0],
+          input.inputProof,
+          await deadlineIn(7 * DAY),
+          auditor.address,
+          ethers.ZeroAddress,
+          0,
+        );
 
     await expect(relock()).to.be.revertedWithCustomError(escrow, "EscrowExists").withArgs(alice.address, ref);
     await mined(escrow.connect(alice).release(ref));
@@ -409,7 +438,16 @@ describe("ConfidentialTodoEscrow", function () {
     await expect(
       escrow
         .connect(alice)
-        .lock(ref, bob.address, input.handles[0], input.inputProof, await deadlineIn(DAY), auditor.address),
+        .lock(
+          ref,
+          bob.address,
+          input.handles[0],
+          input.inputProof,
+          await deadlineIn(DAY),
+          auditor.address,
+          ethers.ZeroAddress,
+          0,
+        ),
     )
       .to.be.revertedWithCustomError(cusdt, "ERC7984UnauthorizedSpender")
       .withArgs(alice.address, escrowAddress);
@@ -420,7 +458,16 @@ describe("ConfidentialTodoEscrow", function () {
     await expect(
       escrow
         .connect(alice)
-        .lock(ref, bob.address, input.handles[0], input.inputProof, await deadlineIn(DAY), auditor.address),
+        .lock(
+          ref,
+          bob.address,
+          input.handles[0],
+          input.inputProof,
+          await deadlineIn(DAY),
+          auditor.address,
+          ethers.ZeroAddress,
+          0,
+        ),
     )
       .to.be.revertedWithCustomError(cusdt, "ERC7984UnauthorizedSpender")
       .withArgs(alice.address, escrowAddress);
@@ -437,7 +484,16 @@ describe("ConfidentialTodoEscrow", function () {
     const input = await fhevm.createEncryptedInput(escrowAddress, alice.address).add64(usdt(50)).encrypt();
     const replay = escrow
       .connect(mallory)
-      .lock(ref, mallory.address, input.handles[0], input.inputProof, await deadlineIn(DAY), auditor.address);
+      .lock(
+        ref,
+        mallory.address,
+        input.handles[0],
+        input.inputProof,
+        await deadlineIn(DAY),
+        auditor.address,
+        ethers.ZeroAddress,
+        0,
+      );
     await expect(replay).to.be.revertedWithCustomError(
       ...fhevm.revertedWithCustomErrorArgs("InputVerifier", "InvalidSigner"),
     );
@@ -454,7 +510,16 @@ describe("ConfidentialTodoEscrow", function () {
     // One encrypted for the token instead fails the escrow's own verification.
     const forToken = await fhevm.createEncryptedInput(cusdtAddress, alice.address).add64(usdt(70)).encrypt();
     await expect(
-      escrow.connect(alice).lock(ref, bob.address, forToken.handles[0], forToken.inputProof, deadline, auditor.address),
+      escrow.connect(alice).lock(
+        ref,
+        bob.address,
+        forToken.handles[0],
+        forToken.inputProof,
+        deadline,
+        auditor.address,
+        ethers.ZeroAddress,
+        0,
+      ),
     ).to.be.revertedWithCustomError(...fhevm.revertedWithCustomErrorArgs("InputVerifier", "InvalidSigner"));
 
     // A contract that forwards handle and proof to the token's confidentialTransferFrom(from, to,
@@ -500,7 +565,16 @@ describe("ConfidentialTodoEscrow", function () {
     await expect(
       escrow
         .connect(mallory)
-        .lock(todoRef("todo-copy"), mallory.address, amount, "0x", await deadlineIn(DAY), auditor.address),
+        .lock(
+          todoRef("todo-copy"),
+          mallory.address,
+          amount,
+          "0x",
+          await deadlineIn(DAY),
+          auditor.address,
+          ethers.ZeroAddress,
+          0,
+        ),
     )
       .to.be.revertedWithCustomError(escrow, "SenderNotAllowedToUseHandle")
       .withArgs(amount, mallory.address);
@@ -508,7 +582,16 @@ describe("ConfidentialTodoEscrow", function () {
     // Alice may: the same amount again for another todo, without encrypting it again.
     const second = todoRef("todo-second");
     await mined(
-      escrow.connect(alice).lock(second, bob.address, amount, "0x", await deadlineIn(7 * DAY), auditor.address),
+      escrow.connect(alice).lock(
+        second,
+        bob.address,
+        amount,
+        "0x",
+        await deadlineIn(7 * DAY),
+        auditor.address,
+        ethers.ZeroAddress,
+        0,
+      ),
     );
     expect(await lockedAmount(alice, second, alice)).to.equal(usdt(120));
     expect(await balanceOf(alice)).to.equal(usdt(60));
@@ -522,7 +605,16 @@ describe("ConfidentialTodoEscrow", function () {
 
     // Alice may use the handle of her own balance; the escrow may not, so it cannot hand it on.
     const balance = await cusdt.confidentialBalanceOf(alice.address);
-    await expect(escrow.connect(alice).lock(ref, bob.address, balance, "0x", await deadlineIn(DAY), auditor.address))
+    await expect(escrow.connect(alice).lock(
+      ref,
+      bob.address,
+      balance,
+      "0x",
+      await deadlineIn(DAY),
+      auditor.address,
+      ethers.ZeroAddress,
+      0,
+    ))
       .to.be.revertedWithCustomError(...fhevm.revertedWithCustomErrorArgs("ACL", "SenderNotAllowed"))
       .withArgs(escrowAddress);
 
@@ -530,7 +622,16 @@ describe("ConfidentialTodoEscrow", function () {
     const { ACLAddress } = await fhevm.getCoprocessorConfig(escrowAddress);
     const acl = new ethers.Contract(ACLAddress, ["function allow(bytes32 handle, address account)"], alice);
     await mined(acl.allow(balance, escrowAddress));
-    await mined(escrow.connect(alice).lock(ref, bob.address, balance, "0x", await deadlineIn(DAY), auditor.address));
+    await mined(escrow.connect(alice).lock(
+      ref,
+      bob.address,
+      balance,
+      "0x",
+      await deadlineIn(DAY),
+      auditor.address,
+      ethers.ZeroAddress,
+      0,
+    ));
     expect(await lockedAmount(alice, ref, alice)).to.equal(usdt(80));
     expect(await balanceOf(alice)).to.equal(0n);
   });
@@ -541,7 +642,16 @@ describe("ConfidentialTodoEscrow", function () {
     const ref = todoRef("todo-zero-handle");
 
     await mined(
-      escrow.connect(alice).lock(ref, bob.address, ethers.ZeroHash, "0x", await deadlineIn(DAY), auditor.address),
+      escrow.connect(alice).lock(
+        ref,
+        bob.address,
+        ethers.ZeroHash,
+        "0x",
+        await deadlineIn(DAY),
+        auditor.address,
+        ethers.ZeroAddress,
+        0,
+      ),
     );
 
     expect((await escrow.escrowOf(alice.address, ref)).status).to.equal(Status.Locked);
@@ -553,7 +663,16 @@ describe("ConfidentialTodoEscrow", function () {
     const ref = todoRef("todo-arguments");
     const input = await fhevm.createEncryptedInput(escrowAddress, alice.address).add64(usdt(1)).encrypt();
     const attempt = (todo: string, beneficiary: string, deadline: number | bigint) =>
-      escrow.connect(alice).lock(todo, beneficiary, input.handles[0], input.inputProof, deadline, auditor.address);
+      escrow.connect(alice).lock(
+        todo,
+        beneficiary,
+        input.handles[0],
+        input.inputProof,
+        deadline,
+        auditor.address,
+        ethers.ZeroAddress,
+        0,
+      );
 
     const now = await time.latest();
     await expect(attempt(ethers.ZeroHash, bob.address, now + DAY)).to.be.revertedWithCustomError(escrow, "ZeroTodoRef");
@@ -596,25 +715,282 @@ describe("ConfidentialTodoEscrow", function () {
     expect(functions).to.include("lock").and.to.not.include("auditor");
   });
 
+  it("locks with a mediator and its period, in public, and keeps the mediator out of the amount", async function () {
+    await wrap(alice, usdt(500));
+    await approveEscrow(alice);
+    const ref = todoRef("todo-mediated");
+    const deadline = await deadlineIn(7 * DAY);
+
+    const receipt = await lockMediated(ref, usdt(200), deadline);
+    record("lock (mediator)", receipt);
+    await expect(receipt)
+      .to.emit(escrow, "Locked")
+      .withArgs(alice.address, ref, bob.address, deadline, auditor.address, mediator.address, 30 * DAY);
+
+    const locked = await escrow.escrowOf(alice.address, ref);
+    expect(locked.status).to.equal(Status.Locked);
+    expect(locked.mediator).to.equal(mediator.address);
+    expect(locked.mediatorPeriod).to.equal(BigInt(30 * DAY));
+    expect(locked.decideBy).to.equal(0n);
+
+    // Naming a mediator grants it nothing on the amount.
+    const refused = await rejection(lockedAmount(alice, ref, mediator));
+    expect(refused.message).to.match(/is not authorized to user decrypt handle/);
+    const { ACLAddress } = await fhevm.getCoprocessorConfig(escrowAddress);
+    const acl = new ethers.Contract(
+      ACLAddress,
+      ["function persistAllowed(bytes32 handle, address account) view returns (bool)"],
+      ethers.provider,
+    );
+    expect(await acl.persistAllowed(locked.amount, mediator.address)).to.equal(false);
+
+    // Named as auditor as well, it can read.
+    const read = todoRef("todo-mediated-and-audited");
+    await lock(alice, read, bob.address, usdt(50), deadline, mediator.address, mediator.address, 30 * DAY);
+    expect(await lockedAmount(alice, read, mediator)).to.equal(usdt(50));
+  });
+
+  it("validates the mediator and its period before touching the token", async function () {
+    await wrap(alice, usdt(10));
+    await approveEscrow(alice);
+    const deadline = await deadlineIn(7 * DAY);
+    const ref = todoRef("todo-mediator-arguments");
+    const attempt = (mediatorAddress: string, period: number) =>
+      escrow
+        .connect(alice)
+        .lock(ref, bob.address, ethers.ZeroHash, "0x", deadline, ethers.ZeroAddress, mediatorAddress, period);
+
+    // No mediator, no period.
+    await expect(attempt(ethers.ZeroAddress, 7 * DAY))
+      .to.be.revertedWithCustomError(escrow, "InvalidMediatorPeriod")
+      .withArgs(7 * DAY);
+    // Neither party, nor the escrow itself, can be the mediator.
+    for (const party of [alice.address, bob.address, escrowAddress]) {
+      await expect(attempt(party, 30 * DAY)).to.be.revertedWithCustomError(escrow, "InvalidMediator").withArgs(party);
+    }
+    // A period from 7 to 90 days.
+    for (const period of [0, 7 * DAY - 1, 90 * DAY + 1]) {
+      await expect(attempt(mediator.address, period))
+        .to.be.revertedWithCustomError(escrow, "InvalidMediatorPeriod")
+        .withArgs(period);
+    }
+    for (const period of [7 * DAY, 90 * DAY]) {
+      const ref = todoRef(`todo-period-${period}`);
+      await mined(
+        escrow
+          .connect(alice)
+          .lock(ref, bob.address, ethers.ZeroHash, "0x", deadline, ethers.ZeroAddress, mediator.address, period),
+      );
+      expect((await escrow.escrowOf(alice.address, ref)).mediatorPeriod).to.equal(BigInt(period));
+    }
+  });
+
+  it("lets only the beneficiary contest, once, and only an escrow with a mediator", async function () {
+    await wrap(alice, usdt(300));
+    await approveEscrow(alice);
+    const ref = todoRef("todo-contested");
+    const unmediated = todoRef("todo-without-mediator");
+    const deadline = await deadlineIn(7 * DAY);
+    await lockMediated(ref, usdt(200), deadline);
+    await lock(alice, unmediated, bob.address, usdt(100), deadline);
+
+    for (const caller of [alice, mediator, mallory]) {
+      await expect(escrow.connect(caller).contest(alice.address, ref))
+        .to.be.revertedWithCustomError(escrow, "NotBeneficiary")
+        .withArgs(caller.address);
+    }
+    await expect(escrow.connect(bob).contest(alice.address, unmediated))
+      .to.be.revertedWithCustomError(escrow, "NoMediator")
+      .withArgs(alice.address, unmediated);
+    await expect(escrow.connect(bob).contest(mallory.address, ref))
+      .to.be.revertedWithCustomError(escrow, "EscrowNotFound")
+      .withArgs(mallory.address, ref);
+    // Nothing to resolve or claim before a contest.
+    await expect(escrow.connect(mediator).resolve(alice.address, ref, true))
+      .to.be.revertedWithCustomError(escrow, "NotContested")
+      .withArgs(alice.address, ref, Status.Locked);
+    await expect(escrow.connect(bob).claim(alice.address, ref))
+      .to.be.revertedWithCustomError(escrow, "NotContested")
+      .withArgs(alice.address, ref, Status.Locked);
+
+    const receipt = await mined(escrow.connect(bob).contest(alice.address, ref));
+    record("contest", receipt);
+    const contestedAt = (await ethers.provider.getBlock(receipt.blockNumber))!.timestamp;
+    const decideBy = BigInt(contestedAt + 30 * DAY);
+    await expect(receipt).to.emit(escrow, "Contested").withArgs(alice.address, ref, decideBy);
+
+    const contested = await escrow.escrowOf(alice.address, ref);
+    expect(contested.status).to.equal(Status.Contested);
+    expect(contested.decideBy).to.equal(decideBy);
+    await expect(escrow.connect(bob).contest(alice.address, ref))
+      .to.be.revertedWithCustomError(escrow, "EscrowContested")
+      .withArgs(alice.address, ref);
+    expect(await escrowBalance()).to.equal(usdt(300));
+  });
+
+  it("takes a contest until the deadline and not after, and a contest stops the refund", async function () {
+    await wrap(alice, usdt(300));
+    await approveEscrow(alice);
+    const inTime = todoRef("todo-contest-in-time");
+    const late = todoRef("todo-contest-late");
+    const deadline = await deadlineIn(2 * DAY);
+    await lockMediated(inTime, usdt(100), deadline);
+    await lockMediated(late, usdt(200), deadline);
+
+    // A block stamped exactly at the deadline is not after it.
+    await time.setNextBlockTimestamp(deadline);
+    await mined(escrow.connect(bob).contest(alice.address, inTime));
+    await time.setNextBlockTimestamp(deadline + 1);
+    await expect(escrow.connect(bob).contest(alice.address, late))
+      .to.be.revertedWithCustomError(escrow, "DeadlinePassed")
+      .withArgs(deadline);
+
+    // The uncontested escrow is refunded as usual; the contested one only by the mediator.
+    await mined(escrow.connect(alice).refund(late));
+    await expect(escrow.connect(alice).refund(inTime))
+      .to.be.revertedWithCustomError(escrow, "EscrowContested")
+      .withArgs(alice.address, inTime);
+    expect((await escrow.escrowOf(alice.address, inTime)).status).to.equal(Status.Contested);
+    expect(await balanceOf(alice)).to.equal(usdt(200));
+    expect(await escrowBalance()).to.equal(usdt(100));
+  });
+
+  it("lets the creator end a dispute by releasing", async function () {
+    await wrap(alice, usdt(150));
+    await approveEscrow(alice);
+    const ref = todoRef("todo-conceded");
+    await lockMediated(ref, usdt(150), await deadlineIn(7 * DAY));
+    await mined(escrow.connect(bob).contest(alice.address, ref));
+
+    await expect(escrow.connect(alice).release(ref))
+      .to.emit(escrow, "Released")
+      .withArgs(alice.address, ref, bob.address);
+    expect(await balanceOf(bob)).to.equal(usdt(150));
+    await expect(escrow.connect(mediator).resolve(alice.address, ref, false))
+      .to.be.revertedWithCustomError(escrow, "NotContested")
+      .withArgs(alice.address, ref, Status.Released);
+  });
+
+  it("pays the beneficiary when the mediator decides for him", async function () {
+    await wrap(alice, usdt(300));
+    await approveEscrow(alice);
+    const ref = todoRef("todo-resolved-for-bob");
+    await lockMediated(ref, usdt(300), await deadlineIn(7 * DAY));
+    await mined(escrow.connect(bob).contest(alice.address, ref));
+
+    for (const caller of [mallory, alice, bob, auditor]) {
+      await expect(escrow.connect(caller).resolve(alice.address, ref, true))
+        .to.be.revertedWithCustomError(escrow, "NotMediator")
+        .withArgs(caller.address);
+    }
+
+    const receipt = await mined(escrow.connect(mediator).resolve(alice.address, ref, true));
+    record("resolve (beneficiary)", receipt);
+    await expect(receipt).to.emit(escrow, "Resolved").withArgs(alice.address, ref, mediator.address, true);
+    await expect(receipt).to.emit(escrow, "Released").withArgs(alice.address, ref, bob.address);
+    await expect(receipt).to.not.emit(escrow, "Refunded");
+
+    expect((await escrow.escrowOf(alice.address, ref)).status).to.equal(Status.Released);
+    expect(await balanceOf(bob)).to.equal(usdt(300));
+    expect(await balanceOf(alice)).to.equal(0n);
+    expect(await escrowBalance()).to.equal(0n);
+    await expect(escrow.connect(bob).claim(alice.address, ref))
+      .to.be.revertedWithCustomError(escrow, "NotContested")
+      .withArgs(alice.address, ref, Status.Released);
+  });
+
+  it("returns the amount to the creator when the mediator decides for her, before the deadline too", async function () {
+    await wrap(alice, usdt(250));
+    await approveEscrow(alice);
+    const ref = todoRef("todo-resolved-for-alice");
+    const deadline = await deadlineIn(7 * DAY);
+    await lockMediated(ref, usdt(250), deadline);
+    await mined(escrow.connect(bob).contest(alice.address, ref));
+
+    const receipt = await mined(escrow.connect(mediator).resolve(alice.address, ref, false));
+    record("resolve (creator)", receipt);
+    expect((await ethers.provider.getBlock(receipt.blockNumber))!.timestamp).to.be.below(deadline);
+    await expect(receipt).to.emit(escrow, "Resolved").withArgs(alice.address, ref, mediator.address, false);
+    await expect(receipt).to.emit(escrow, "Refunded").withArgs(alice.address, ref);
+    await expect(receipt).to.not.emit(escrow, "Released");
+
+    expect((await escrow.escrowOf(alice.address, ref)).status).to.equal(Status.Refunded);
+    expect(await balanceOf(alice)).to.equal(usdt(250));
+    expect(await balanceOf(bob)).to.equal(0n);
+    expect(await escrowBalance()).to.equal(0n);
+  });
+
+  it("lets the mediator decide until decideBy, and the beneficiary claim after it", async function () {
+    await wrap(alice, usdt(400));
+    await approveEscrow(alice);
+    const decided = todoRef("todo-decided-at-the-last-second");
+    const silent = todoRef("todo-mediator-silent");
+    const deadline = await deadlineIn(7 * DAY);
+    await lockMediated(decided, usdt(100), deadline, 7 * DAY);
+    await lockMediated(silent, usdt(300), deadline, 7 * DAY);
+    await mined(escrow.connect(bob).contest(alice.address, decided));
+    await mined(escrow.connect(bob).contest(alice.address, silent));
+    const decidedBy = Number((await escrow.escrowOf(alice.address, decided)).decideBy);
+    const silentBy = Number((await escrow.escrowOf(alice.address, silent)).decideBy);
+    expect(silentBy).to.be.above(decidedBy);
+
+    // A block stamped exactly at decideBy is not after it: the mediator may still decide.
+    await time.setNextBlockTimestamp(decidedBy);
+    await mined(escrow.connect(mediator).resolve(alice.address, decided, false));
+
+    await time.setNextBlockTimestamp(silentBy);
+    await expect(escrow.connect(bob).claim(alice.address, silent))
+      .to.be.revertedWithCustomError(escrow, "MediatorPeriodNotOver")
+      .withArgs(silentBy);
+    await time.setNextBlockTimestamp(silentBy + 1);
+    await expect(escrow.connect(mediator).resolve(alice.address, silent, false))
+      .to.be.revertedWithCustomError(escrow, "MediatorPeriodOver")
+      .withArgs(silentBy);
+    for (const caller of [alice, mediator, mallory]) {
+      await expect(escrow.connect(caller).claim(alice.address, silent))
+        .to.be.revertedWithCustomError(escrow, "NotBeneficiary")
+        .withArgs(caller.address);
+    }
+
+    const receipt = await mined(escrow.connect(bob).claim(alice.address, silent));
+    record("claim", receipt);
+    await expect(receipt).to.emit(escrow, "Released").withArgs(alice.address, silent, bob.address);
+    await expect(receipt).to.not.emit(escrow, "Resolved");
+
+    expect((await escrow.escrowOf(alice.address, silent)).status).to.equal(Status.Released);
+    expect(await balanceOf(bob)).to.equal(usdt(300));
+    expect(await balanceOf(alice)).to.equal(usdt(100));
+    expect(await escrowBalance()).to.equal(0n);
+  });
+
   it("emits no amounts and no amount handles", async function () {
-    await wrap(alice, usdt(90));
+    await wrap(alice, usdt(150));
     await approveEscrow(alice);
     const released = todoRef("todo-events-released");
     const refunded = todoRef("todo-events-refunded");
+    const resolved = todoRef("todo-events-resolved");
+    const claimed = todoRef("todo-events-claimed");
     const deadline = await deadlineIn(DAY);
 
     const receipts = [
       await lock(alice, released, bob.address, usdt(40), deadline),
       await lock(alice, refunded, bob.address, usdt(50), deadline),
+      await lockMediated(resolved, usdt(30), deadline, 7 * DAY),
+      await lockMediated(claimed, usdt(30), deadline, 7 * DAY),
       await mined(escrow.connect(alice).release(released)),
+      await mined(escrow.connect(bob).contest(alice.address, resolved)),
+      await mined(escrow.connect(bob).contest(alice.address, claimed)),
+      await mined(escrow.connect(mediator).resolve(alice.address, resolved, false)),
     ];
     await time.increaseTo(deadline + 1);
     receipts.push(await mined(escrow.connect(alice).refund(refunded)));
+    await time.increaseTo((await escrow.escrowOf(alice.address, claimed)).decideBy + 1n);
+    receipts.push(await mined(escrow.connect(bob).claim(alice.address, claimed)));
 
-    const handles = [
-      (await escrow.escrowOf(alice.address, released)).amount,
-      (await escrow.escrowOf(alice.address, refunded)).amount,
-    ].map((handle) => handle.slice(2).toLowerCase());
+    const handles: string[] = [];
+    for (const ref of [released, refunded, resolved, claimed]) {
+      handles.push((await escrow.escrowOf(alice.address, ref)).amount.slice(2).toLowerCase());
+    }
 
     const escrowLogs = receipts.flatMap((receipt) =>
       receipt.logs.filter((log) => log.address.toLowerCase() === escrowAddress.toLowerCase()),
@@ -622,18 +998,26 @@ describe("ConfidentialTodoEscrow", function () {
     expect(escrowLogs.map((log) => escrow.interface.parseLog(log)?.name)).to.deep.equal([
       "Locked",
       "Locked",
+      "Locked",
+      "Locked",
       "Released",
+      "Contested",
+      "Contested",
+      "Resolved",
       "Refunded",
+      "Refunded",
+      "Released",
     ]);
     for (const log of escrowLogs) {
       const payload = [...log.topics, log.data].join("").toLowerCase();
       for (const handle of handles) expect(payload).to.not.contain(handle);
     }
 
-    // The only bytes32 an event carries is the todo reference.
-    for (const name of ["Locked", "Released", "Refunded"] as const) {
+    // The only bytes32 an event carries is the todo reference; the rest are addresses, times and an outcome.
+    const plain = ["uint64 deadline", "uint32 mediatorPeriod", "uint64 decideBy", "bool toBeneficiary"];
+    for (const name of ["Locked", "Released", "Refunded", "Contested", "Resolved"] as const) {
       const inputs = escrow.interface.getEvent(name).inputs.map((input) => `${input.type} ${input.name}`);
-      expect(inputs.filter((input) => !input.startsWith("address ") && input !== "uint64 deadline")).to.deep.equal([
+      expect(inputs.filter((input) => !input.startsWith("address ") && !plain.includes(input))).to.deep.equal([
         "bytes32 todoRef",
       ]);
     }
@@ -680,7 +1064,16 @@ describe("ConfidentialTodoEscrow against OpenZeppelin's ERC-7984 0.6.0-rc.0", fu
   async function lock(creator: HardhatEthersSigner, ref: string, amount: bigint, deadline: number) {
     const input = await fhevm.createEncryptedInput(escrowAddress, creator.address).add64(amount).encrypt();
     return mined(
-      escrow.connect(creator).lock(ref, bob.address, input.handles[0], input.inputProof, deadline, auditor.address),
+      escrow.connect(creator).lock(
+        ref,
+        bob.address,
+        input.handles[0],
+        input.inputProof,
+        deadline,
+        auditor.address,
+        ethers.ZeroAddress,
+        0,
+      ),
     );
   }
 
