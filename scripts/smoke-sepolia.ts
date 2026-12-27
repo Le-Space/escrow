@@ -17,8 +17,9 @@
  * address) through the relayer, simulates the lock that input makes (eth_call), public-decrypts an amount
  * cUSDTMock published for decryption, and prints the plan of the full run.
  *
- * Every lock names no auditor (the zero address), the default planned for the app's lock form; escrowOf must
- * say so.
+ * Every lock names no auditor and no mediator (the zero address), the default planned for the app's lock
+ * form; escrowOf must say so. The ways out of a dispute (contest, resolve, claim) are run by the Hardhat tests
+ * and the mainnet fork run, not here: they need a mediator with gas and days of waiting.
  *
  * The full run's beneficiary is a wallet made in memory for the run. It only signs decryption requests, so
  * it needs no ETH. Its key is never printed and is gone when the run ends, with what it received.
@@ -63,8 +64,8 @@ import { network } from "hardhat";
 import { ConfidentialTodoEscrow__factory, type ConfidentialTodoEscrow } from "../types";
 
 // The deployment recorded in README.md, once there is one of this source. The one of 2026-09-16
-// (0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429) runs the earlier source, whose `lock` takes no auditor, so this
-// script cannot drive it.
+// (0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429) runs the earlier source, whose `lock` takes neither an auditor
+// nor a mediator, so this script cannot drive it.
 const DEFAULT_ESCROW = "";
 const SEPOLIA_CHAIN_ID = 11155111n;
 // ZamaConfig's confidential protocol id for Zama's testnet.
@@ -109,7 +110,7 @@ const GAS = {
 };
 
 // ConfidentialTodoEscrow.Status
-const STATUS = ["None", "Locked", "Released", "Refunded"] as const;
+const STATUS = ["None", "Locked", "Released", "Refunded", "Contested"] as const;
 type StatusName = (typeof STATUS)[number];
 
 // cUSDTMock is an ERC-1967 proxy. Its implementation, ConfidentialWrapper at
@@ -557,6 +558,9 @@ async function expectEscrow(
     if (escrow.auditor !== ZeroAddress) {
       throw new Error(`the escrow names ${escrow.auditor} as its auditor, not nobody`);
     }
+    if (escrow.mediator !== ZeroAddress || escrow.mediatorPeriod !== 0n) {
+      throw new Error(`the escrow names ${escrow.mediator} as its mediator, not nobody`);
+    }
     return { value: escrow.amount, detail: `amount handle ${escrow.amount}` };
   });
 }
@@ -601,7 +605,17 @@ async function lock(
     const deadline = (await latestTimestamp(ctx)) + duration;
     const escrow = ctx.escrow.connect(creator);
     const { receipt, tx } = await transact(
-      () => escrow.lock(ref, beneficiary, input.encryptedValues[0], input.inputProof, deadline, ZeroAddress),
+      () =>
+        escrow.lock(
+          ref,
+          beneficiary,
+          input.encryptedValues[0],
+          input.inputProof,
+          deadline,
+          ZeroAddress,
+          ZeroAddress,
+          0,
+        ),
       CONFIRMATIONS_BEFORE_DECRYPT,
     );
     if (!hasEvent(ctx, receipt, "Locked")) throw new StepFailure("the receipt has no Locked event", undefined, tx);
@@ -695,6 +709,8 @@ async function dryRun(ctx: Context) {
           input.inputProof,
           deadline,
           ZeroAddress,
+          ZeroAddress,
+          0,
           {
             from: stranger,
           },
@@ -756,8 +772,10 @@ Plan of the full run, npm run smoke:sepolia
   beneficiary  a wallet made in memory: signs decryption requests only, needs no ETH, key never printed
   1 fund       decrypt the creator's ${ctx.symbol}; below ${ctx.refund ? `2 x ${amount}` : amount}: mint ${ctx.underlyingSymbol}, approve, wrap
   2 operator   setOperator(escrow, now + 1 h)
-  3 lock       encrypt ${amount} for (escrow, creator), lock it under a fresh todoRef until now + 1 day, no auditor
-  4 check      escrowOf shows Locked, no auditor; the amount decrypts to ${amount} for the creator and the beneficiary
+  3 lock       encrypt ${amount} for (escrow, creator), lock it under a fresh todoRef until now + 1 day,
+               no auditor, no mediator
+  4 check      escrowOf shows Locked, no auditor, no mediator; the amount decrypts to ${amount} for the creator
+               and the beneficiary
   5 shortfall  lock ${tokens(ctx, MAX_UINT64)} under a second todoRef: it goes through and decrypts to 0
   6 release    release the first lock; escrowOf shows Released; the beneficiary's balance decrypts to ${amount}
   7 refund     ${ctx.refund ? "included" : "only with SMOKE_REFUND=1"}: lock with a 90 s deadline, wait, refund; the creator's balance rises by ${amount}
