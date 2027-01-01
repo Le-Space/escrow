@@ -287,7 +287,8 @@ also keeps the RPC URL out of its output.
 | `ETHERSCAN_API_KEY` | `verify:etherscan`, `verify:etherscan:*` | |
 
 Per run, on the command line: `ESCROW_ADDRESS` and `ESCROW_DEPLOY_TX` for the verify scripts, and
-`ESCROW_ADDRESS`, `SMOKE_AMOUNT`, `SMOKE_REFUND` and `SMOKE_DEBUG` for the [smoke test](#smoke-test).
+`ESCROW_ADDRESS`, `SMOKE_AMOUNT`, `SMOKE_REFUND`, `SMOKE_DISPUTE`, `SMOKE_CLAIM` and `SMOKE_DEBUG` for the
+[smoke test](#smoke-test).
 Without `ESCROW_ADDRESS` the smoke test drives the deployment recorded below (`DEFAULT_ESCROW`).
 
 ### Deploy
@@ -384,7 +385,7 @@ and KMS, through `@zama-fhe/sdk` (see [Why `@zama-fhe/sdk`](#why-zama-fhesdk)). 
 escrow's token to be cUSDTMock. Every relayer call, encryption or decryption, gets three attempts,
 10 s and 30 s apart, and each failed attempt is logged with the SDK's own message; transactions are
 not retried. Each step prints `ok`, `FAILED` or `skipped` as it runs. The run ends with a table of
-step, result, time, relayer attempts and Etherscan link, and exits with 1 if any step failed.
+step, result, time, relayer attempts, gas and Etherscan link, and exits with 1 if any step failed.
 
 Every step of both modes, explained simply and technically with the transactions of the full run of
 2026-09-16, is in the chapter's
@@ -435,16 +436,16 @@ an account with an ACL grant on the handle, which only the full run creates.
 #### Full run
 
 ```sh
-npm run smoke:sepolia                  # SMOKE_AMOUNT=1 by default
-SMOKE_REFUND=1 npm run smoke:sepolia   # also a refund, a few minutes longer
+npm run smoke:sepolia                             # SMOKE_AMOUNT=1 by default
+SMOKE_REFUND=1 npm run smoke:sepolia              # also a refund, a few minutes longer
+SMOKE_DISPUTE=1 npm run smoke:sepolia             # also two disputes, and a third for the claim
+SMOKE_CLAIM=0x<todoRef> npm run smoke:sepolia     # seven days later: only the claim
 ```
 
-It needs `DEPLOYER_PRIVATE_KEY` with Sepolia ETH; that account is the creator. Every lock names no
-auditor and no mediator, the default planned for the app's lock form. A dispute is not part of the
-smoke test: it needs a mediator with gas and at least seven days. The Hardhat tests and the
-[mainnet fork run](#mainnet-fork-run) cover it. The beneficiary is a wallet made in memory for
-the run. It only signs decryption
-requests, needs no ETH, and its key is never printed.
+It needs `DEPLOYER_PRIVATE_KEY` with Sepolia ETH; that account is the creator. The locks of steps 3 to
+7 name no auditor and no mediator, the default planned for the app's lock form. The beneficiary is a
+wallet made in memory for the run, and its key is never printed. Without `SMOKE_DISPUTE` it only
+signs decryption requests and needs no ETH.
 
 | Step | What it does | Passes when |
 | --- | --- | --- |
@@ -455,13 +456,24 @@ requests, needs no ETH, and its key is never printed.
 | 5. Shortfall | Locks 2^64 - 1, more than any balance, under a second `todoRef`. | The lock goes through, and its amount decrypts to 0. |
 | 6. Release | Releases the first lock; `escrowOf`; the beneficiary decrypts its cUSDTMock balance. | Status `Released`; the balance decrypts to `SMOKE_AMOUNT`. |
 | 7. Refund | Only with `SMOKE_REFUND=1`: locks with a 90 s deadline, decrypts the lock and the creator's balance, waits for a block past the deadline, refunds. | Status `Refunded`; the balance rose by `SMOKE_AMOUNT`. |
+| 8. Dispute | Only with `SMOKE_DISPUTE=1`: sends the beneficiary and a mediator made in memory ETH for their gas. Twice it locks `SMOKE_AMOUNT` with that mediator and 7 days to decide, the beneficiary contests, and the mediator decides, once for the beneficiary and once for the creator. A third lock pays the creator itself, under a mediator that is a random address: the creator contests it and nobody can decide it. | `Contested` with `decideBy` 7 days after the contest; after each decision `Resolved` and `Released` or `Refunded`, and the payee's balance rose by `SMOKE_AMOUNT`. The run ends by printing the command for step 9 and the time from which it works. |
+| 9. Claim | A run of its own, `SMOKE_CLAIM=<todoRef>`, once the 7 days of the third lock are over: the creator claims it. It reads `escrowOf` first and sends nothing while the mediator may still decide. | Status `Released`; the creator's balance rose by the locked amount. |
+
+The third lock of step 8 pays the creator itself so that the claim, seven days later, needs no key
+but `DEPLOYER_PRIVATE_KEY`: the keys made in memory are gone by then. Its claim therefore pays into a
+balance that exists already, as do both decisions, whose payees were paid before; the first payment to
+an empty balance costs about 109,000 gas more under Glamsterdam (see the release and the refund of
+2027-01-01). The refusals, a refund while contested, a claim too early and a decision too late, are
+not sent on Sepolia; the Hardhat tests and the [mainnet fork run](#mainnet-fork-run) cover them. The
+mediator of the first two disputes and the beneficiary keep the ETH they did not spend, and their keys
+are gone when the run ends.
 
 A transaction whose result is decrypted next waits for two confirmations first. A step whose input
 failed is skipped. A good run ends with every step `ok`, relayer steps at `1/3` when the relayer
-answered at once, then `spent ... ETH in N transactions; the creator went from ... to ... ETH` and
-`passed: N steps ok, M skipped`. `ESCROW_ADDRESS` tests another deployment, `SMOKE_AMOUNT` takes
-cUSDTMock with up to 6 decimals, and `SMOKE_DEBUG=1` adds the SDK's diagnostics and `@fhevm/sdk`'s
-trace of every relayer request.
+answered at once, the gas of each transaction from its receipt, then `spent ... ETH in N transactions;
+the creator went from ... to ... ETH` and `passed: N steps ok, M skipped`. `ESCROW_ADDRESS` tests
+another deployment, `SMOKE_AMOUNT` takes cUSDTMock with up to 6 decimals, and `SMOKE_DEBUG=1` adds the
+SDK's diagnostics and `@fhevm/sdk`'s trace of every relayer request.
 
 #### Full run of 2027-01-01
 
@@ -542,8 +554,15 @@ beneficiary's balance handle is non-zero. The seven transactions used 2,269,800 
   2,269,800 gas and 0.00242 ETH for 7 transactions with wrapping: a lock 682,630 (657,529 for the
   underfunded one), a release 412,902, a wrap 367,250, and mint, approve and `setOperator` 46,600 to
   51,760.
+- `SMOKE_DISPUTE` adds 10 transactions: two ETH transfers, three locks, three contests and two
+  decisions. Their gas under Glamsterdam is not measured yet; the script plans with the fork run's
+  figures under the old rules times 2.8, about what the release grew by: 0.11 M a contest and 1.2 M
+  a decision or a claim, which puts the whole dispute part near 8.5 M. It sends the beneficiary
+  three times the gas of two contests and the mediator three times that of two decisions, at the
+  `maxFeePerGas` of the moment.
 - The `SMOKE_AMOUNT` each run releases stays with a beneficiary whose key is gone, and the
-  underfunded lock stays `Locked` over an encrypted 0.
+  underfunded lock stays `Locked` over an encrypted 0. With `SMOKE_DISPUTE`, the beneficiary also
+  keeps the amount the mediator awarded it.
 
 #### Troubleshooting
 
