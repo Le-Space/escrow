@@ -8,7 +8,7 @@
  *
  *   SEPOLIA_RPC_URL=https://...  # required, never printed
  *   DEPLOYER_PRIVATE_KEY=0x...   # full run only: the creator. The dry run never reads it.
- *   ESCROW_ADDRESS=0x...         # required until a deployment of this source is recorded in DEFAULT_ESCROW
+ *   ESCROW_ADDRESS=0x...         # optional: a deployment other than DEFAULT_ESCROW, the one of 2027-01-01
  *   SMOKE_AMOUNT=1               # optional, in cUSDTMock with up to 6 decimals, default 1
  *   SMOKE_REFUND=1               # optional, full run: also lock with a 90 s deadline and refund
  *   SMOKE_DEBUG=1                # optional: SDK diagnostics, and @fhevm/sdk's own trace of each relayer request
@@ -63,10 +63,10 @@ import { network } from "hardhat";
 
 import { ConfidentialTodoEscrow__factory, type ConfidentialTodoEscrow } from "../types";
 
-// The deployment recorded in README.md, once there is one of this source. The one of 2026-09-16
+// The deployment of 2027-01-01 recorded in README.md. The one of 2026-09-16
 // (0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429) runs the earlier source, whose `lock` takes neither an auditor
 // nor a mediator, so this script cannot drive it.
-const DEFAULT_ESCROW = "";
+const DEFAULT_ESCROW = "0xe0B14C4C88AE91f7c095123b2f236Aa78962DECC";
 const SEPOLIA_CHAIN_ID = 11155111n;
 // ZamaConfig's confidential protocol id for Zama's testnet.
 const ZAMA_TESTNET_PROTOCOL_ID = 10001n;
@@ -96,17 +96,17 @@ const UNWRAP_SEARCH_BLOCKS = 5_000;
 const UNWRAP_SEARCH_CHUNK = 500;
 const UNWRAP_MIN_AGE_BLOCKS = 20;
 
-// Rough gas per transaction, for the plan and the balance check; the run prints what it paid. USDTMock and
-// cUSDTMock calls as mined on Sepolia in September 2026, lock from eth_estimateGas on Sepolia, release and
-// refund from the FHEVM mock in `npm test` scaled by the lock's ratio (1.3).
+// Gas per transaction, for the plan and the balance check; the run prints what it paid. As mined on Sepolia in
+// the full run of 2027-01-01, under the gas rules Sepolia runs since Glamsterdam (EIP-8037), rounded up. The
+// first lock of a fresh deployment also creates the escrow's balance in the token; later locks take ~106 k less.
 const GAS = {
-  mint: 52_000n,
-  approve: 47_000n,
-  wrap: 350_000n,
-  setOperator: 52_000n,
-  lock: 710_000n,
-  release: 460_000n,
-  refund: 430_000n,
+  mint: 141_000n,
+  approve: 129_000n,
+  wrap: 818_000n,
+  setOperator: 134_000n,
+  lock: 1_781_000n,
+  release: 1_147_000n,
+  refund: 1_039_000n,
 };
 
 // ConfidentialTodoEscrow.Status

@@ -263,9 +263,10 @@ In this order, all in the repository root: [prerequisites](#prerequisites), [`.e
 
 - Node 22 or later, and `npm ci` in the repository root (not pnpm, see [Why npm](#why-npm)).
 - A Sepolia JSON-RPC endpoint.
-- A throwaway key that holds Sepolia ETH and nothing else. The deployment used 950,017 gas, a full
-  smoke run needs about 2 to 3.5 M gas. The dry smoke run and Sourcify need no key; Etherscan needs
-  an API key.
+- A throwaway key that holds Sepolia ETH and nothing else. The deployment of 2027-01-01 used
+  9,943,746 gas and a full smoke run with a refund 8.5 M, under the gas rules Sepolia runs since
+  Glamsterdam (see [Cost](#cost)). The dry smoke run and Sourcify need no key; Etherscan needs an API
+  key.
 - `npm test` and `npm run typecheck` pass on the commit you deploy.
 
 ### `.env`
@@ -284,7 +285,7 @@ also keeps the RPC URL out of its output.
 
 Per run, on the command line: `ESCROW_ADDRESS` and `ESCROW_DEPLOY_TX` for the verify scripts, and
 `ESCROW_ADDRESS`, `SMOKE_AMOUNT`, `SMOKE_REFUND` and `SMOKE_DEBUG` for the [smoke test](#smoke-test).
-The smoke test needs `ESCROW_ADDRESS` until a deployment of this source is recorded below.
+Without `ESCROW_ADDRESS` the smoke test drives the deployment recorded below (`DEFAULT_ESCROW`).
 
 ### Deploy
 
@@ -303,8 +304,32 @@ call).
 ### Record the deployment
 
 Copy what the deployment printed into this table, and the address into `DEFAULT_ESCROW` in
-[`scripts/smoke-sepolia.ts`](scripts/smoke-sepolia.ts). `DEFAULT_ESCROW` is empty for now: the
-deployment below runs an earlier source, whose `lock` the scripts of this one cannot call.
+[`scripts/smoke-sepolia.ts`](scripts/smoke-sepolia.ts).
+
+| | |
+| --- | --- |
+| Escrow | [`0xe0B14C4C88AE91f7c095123b2f236Aa78962DECC`](https://sepolia.etherscan.io/address/0xe0B14C4C88AE91f7c095123b2f236Aa78962DECC) |
+| Deployed | 2027-01-01, block 12453668, [transaction](https://sepolia.etherscan.io/tx/0x8976253cf8d47c24b05df7bf220f95bbe3d6af0dea04aff15fbce51c89c94a08), 9,943,746 gas, from commit `ebb3a26` |
+| Token | cUSDTMock `0x4E7B06D78965594eB5EF5414c357ca21E1554491` |
+| Source | Verified on [Etherscan](https://sepolia.etherscan.io/address/0xe0B14C4C88AE91f7c095123b2f236Aa78962DECC#code) and [Sourcify](https://repo.sourcify.dev/11155111/0xe0B14C4C88AE91f7c095123b2f236Aa78962DECC) (2027-01-01, see [Verify the source](#verify-the-source)) |
+
+The deployment's input is this directory's creation code at commit `ebb3a26` followed by the token's
+address, byte for byte, and its runtime code (6,065 bytes, solc 0.8.27) matches that build outside the
+five immutable slots that hold the token. Sourcify reports `match` for creation and runtime code.
+`exact_match` is out of reach, because the build sets `bytecodeHash: "none"` and the bytecode
+therefore carries no metadata hash to compare.
+
+It used 9,943,746 gas, where the same deployment on the [mainnet fork](#mainnet-fork-run) used
+1,456,674. Sepolia has run Glamsterdam since 2026-10-06, and its
+[EIP-8037](https://eips.ethereum.org/EIPS/eip-8037) prices new state at 1,530 gas a byte: a byte of
+code costs 1,530 instead of 200, a new account 183,600 instead of 32,000, a new storage slot 97,920
+instead of 20,000. Of the 9,943,746, the 6,065 bytes of code take 9,279,450, the new account 183,600,
+and the three slots in which the FHE library keeps the addresses of Zama's ACL, coprocessor and KMS
+verifier 293,760; 186,936 are execution. Mainnet still runs the old rules;
+[ethereum.org](https://ethereum.org/roadmap/glamsterdam/) names 2027-01-26 for Glamsterdam there, not
+confirmed (page of 2026-12-22).
+
+#### Earlier deployment, 2026-09-16
 
 | | |
 | --- | --- |
@@ -314,19 +339,16 @@ deployment below runs an earlier source, whose `lock` the scripts of this one ca
 | Auditor | `0xd81Ad65eF9DdBC6Cf1A81FF2EF21B372EFBf4621`, the deployer's own address, fixed in the constructor of that earlier source for every lock. |
 | Source | Verified on [Etherscan](https://sepolia.etherscan.io/address/0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429#code) and [Sourcify](https://repo.sourcify.dev/11155111/0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429), and shown as verified on [Blockscout](https://eth-sepolia.blockscout.com/address/0x6Ee3Fa9d3aEdaAD189F5DeA9d859605c9D743429?tab=contract) (2026-09-16, see [Verify the source](#verify-the-source)) |
 
-This deployment runs the contract as it was before three changes: the escrow moved to the token's
+It runs the contract as of commit `5619536`, before three changes: the escrow moved to the token's
 transfers that take an input proof ([Which token calls](#which-token-calls)), the auditor moved
 from the constructor to `lock` ([Who can decrypt](#who-can-decrypt)), and a lock may name a mediator
 ([Dispute](#dispute)). It still calls the bare-handle transfers, which cUSDTMock has, allows one
-auditor every amount and has no dispute. Until it is redeployed, the
-comparison below holds for that earlier source, the contract as of commit `5619536` (2026-09-16), not
-for this directory's build.
+auditor every amount and has no dispute, and the scripts of this directory cannot call its `lock`.
+The escrow01 demo in [Le-Space/simple-todo](https://github.com/Le-Space/simple-todo) still uses it.
 
-Its runtime code matched that build (solc 0.8.27) byte for byte outside the seven
+Its runtime code matched the build of that commit (solc 0.8.27) byte for byte outside the seven
 immutable slots, which hold the token (five) and the auditor (two). Sourcify reports `match` for
-creation and runtime code. `exact_match` is out of reach, because the build sets
-`bytecodeHash: "none"` and the bytecode therefore carries no metadata hash to compare. Blockscout
-imported Sourcify's result without a separate submission.
+creation and runtime code, and Blockscout imported Sourcify's result without a separate submission.
 
 ### Verify the source
 
@@ -435,6 +457,40 @@ answered at once, then `spent ... ETH in N transactions; the creator went from .
 cUSDTMock with up to 6 decimals, and `SMOKE_DEBUG=1` adds the SDK's diagnostics and `@fhevm/sdk`'s
 trace of every relayer request.
 
+#### Full run of 2027-01-01
+
+Against the deployment of that day, with `SMOKE_REFUND=1`: creator
+`0xd81Ad65eF9DdBC6Cf1A81FF2EF21B372EFBf4621`, beneficiary `0xdd3A6149B5fBb639F9b51B9729B38C9FAB0962C3`
+(made for the run), `SMOKE_AMOUNT` 1, `@zama-fhe/sdk` 3.6.0 on `@fhevm/sdk` 0.13.2. All 30 steps passed,
+every relayer step on its first attempt. The creator held no cUSDTMock, so step 1 minted, approved and
+wrapped 2.0. Times are the script's step times, slowed that morning by a local network that took 1 to
+6 s to open a connection; gas is from the receipts, under Glamsterdam's rules.
+
+| Step | Time | Transaction | Gas |
+| --- | ---: | --- | ---: |
+| mint 2.0 USDTMock | 30.3 s | [`0xb27cfe18…`](https://sepolia.etherscan.io/tx/0xb27cfe18f10d4e9f98ccb30ad83e1954817c848f40122847bccfe28b4f29c40b) | 140,980 |
+| approve | 10.0 s | [`0x3986d34d…`](https://sepolia.etherscan.io/tx/0x3986d34ddb869f6a75f8fcc4e752c2890af745254e05b9d7cdbed7d11c076d52) | 128,620 |
+| wrap into 2.0 cUSDTMock | 14.1 s | [`0x73b20b29…`](https://sepolia.etherscan.io/tx/0x73b20b2964aff7da8ec9226bfc119e8eb8ff874e10fd83457299e2bf67bf2aa3) | 817,112 |
+| `setOperator(escrow, now + 1 h)` | 39.8 s | [`0xcce773ad…`](https://sepolia.etherscan.io/tx/0xcce773ad182a18b7f24df9e114f44031957b5dc25077f825d45a2ef46fb395cc) | 133,549 |
+| encrypt 1.0 | 61.2 s | – | – |
+| lock, 2 confirmations | 31.5 s | [`0x04442dd2…`](https://sepolia.etherscan.io/tx/0x04442dd22b8e08a3b226a482678f465b9db52eac4ab18de5d03ecf12377a8f3d), block 12453775 | 1,780,477 |
+| decrypt the amount as creator, then as beneficiary | 6.9 s, 28.3 s | – | – |
+| lock uint64 max (underfunded), decrypts to 0 | 22.7 s | [`0x2e4369f9…`](https://sepolia.etherscan.io/tx/0x2e4369f964fb4c4937ef5476eede3fc3e39e947a35a805525016d98e7cfe9241), block 12453781 | 1,674,044 |
+| release; the beneficiary's balance decrypts to 1.0 | 31.3 s | [`0xe6668b61…`](https://sepolia.etherscan.io/tx/0xe6668b61a9cd94347e122d08862c3d12f3a6b7e0f59669a03aee212df10e9161), block 12453784 | 1,146,965 |
+| lock with a 90 s deadline | 39.5 s | [`0x0995ba84…`](https://sepolia.etherscan.io/tx/0x0995ba84d1f4c62263af57140b97889c17c2a7fbfa5e7caf92d4d37a089495d5), block 12453788 | 1,674,020 |
+| wait for a block past the deadline | 52.0 s | – | – |
+| refund; the creator's balance goes from 0.0 to 1.0 | 32.6 s | [`0xb4bbdb1f…`](https://sepolia.etherscan.io/tx/0xb4bbdb1f41c78c274c69b11705a3a25021dcedb1143e0f57d69cb03ad9ddb3d4), block 12453795 | 1,038,202 |
+
+The nine transactions used 8,533,969 gas and cost 0.000000102 ETH at a gas price near zero: the creator
+went from 2.235391914859565045 to 2.235391812405110447 ETH. Each costs 2.2 to 2.8 times the gas of its
+counterpart on 2026-09-16, and most of that is Sepolia's rules, not the contract: on the mainnet fork,
+under the old rules, this source locks for 521,420 gas and pays out for 413,621 to 441,364. Every one of
+these transactions creates storage slots, in the token's balances and in Zama's ACL, which records who
+may use each new encrypted value, and a new slot now costs about 111,000 gas instead of about 22,000
+(EIP-8037, plus 10,000 for the write under EIP-8038). The first lock cost about 106,000 more than the
+later ones, because it also created the escrow's balance in the token, and the release about 109,000
+more than the refund, because it paid a beneficiary whose balance was still empty.
+
 #### Full run of 2026-09-16
 
 Creator and auditor `0xd81Ad65eF9DdBC6Cf1A81FF2EF21B372EFBf4621`, beneficiary
@@ -471,14 +527,15 @@ beneficiary's balance handle is non-zero. The seven transactions used 2,269,800 
 - The dry run costs nothing.
 - A full run sends 4 transactions when the creator already holds the amount in cUSDTMock
   (`setOperator`, two locks, the release) and 7 when it wraps first; `SMOKE_REFUND` adds a lock and a
-  refund. That is about 1.9 M gas, 2.4 M with wrapping and 1.1 M more with the refund. A lock takes
-  about 0.7 M (`eth_estimateGas` on Sepolia), a wrap 0.35 M, mint, approve and `setOperator` 25 to
-  52 k each (as mined on Sepolia); release and refund take 0.35 and 0.33 M in the FHEVM mock, which
-  prices a lock at 0.53 M. At the 1 to 2 gwei of 2026-09-16 a run costs 0.002 to 0.007 ETH, and prints
-  what it paid.
-- Measured in the full run of 2026-09-16, with wrapping: 2,269,800 gas and 0.00242 ETH for 7
-  transactions. A lock used 682,630 gas (657,529 for the underfunded one), a release 412,902, a wrap
-  367,250, and mint, approve and `setOperator` 46,600 to 51,760.
+  refund. Under Glamsterdam's rules, as mined on 2027-01-01, that is about 4.7 M gas, 5.8 M with
+  wrapping and 2.7 M more with the refund. A lock takes 1.67 to 1.78 M, a release 1.15 M, a refund
+  1.04 M, a wrap 0.82 M, and mint, approve and `setOperator` 129 to 141 k each. At 1 gwei the whole
+  run with wrapping and refund would cost 0.0085 ETH; on 2027-01-01 it cost 0.0000001 ETH. The run
+  prints what it paid.
+- Before Glamsterdam reached Sepolia, the full run of 2026-09-16 against the earlier source used
+  2,269,800 gas and 0.00242 ETH for 7 transactions with wrapping: a lock 682,630 (657,529 for the
+  underfunded one), a release 412,902, a wrap 367,250, and mint, approve and `setOperator` 46,600 to
+  51,760.
 - The `SMOKE_AMOUNT` each run releases stays with a beneficiary whose key is gone, and the
   underfunded lock stays `Locked` over an encrypted 0.
 
@@ -598,7 +655,9 @@ network. Nor can the run lock a freshly encrypted amount: an input proof comes f
 
 Mainnet block 26713870, read through cloudflare-eth.com (publicnode did not resolve that morning),
 Hardhat 2.28.6 with its default hardfork, Osaka, the one mainnet runs. Gas includes the token's share; a
-hardfork that reprices gas changes these figures. Each `ACL.allow(balance, escrow)` before a lock took
+hardfork that reprices gas changes these figures. Glamsterdam is one: on Sepolia, which runs it, the
+deployment used 9,943,746 gas and a lock 1.67 to 1.78 M (see [Record the deployment](#record-the-deployment)
+and the [full run of 2027-01-01](#full-run-of-2027-01-01)). Each `ACL.allow(balance, escrow)` before a lock took
 58,400 gas, each `approve` before a wrap 55,558 or 55,570.
 
 | Step | Result | Gas |
