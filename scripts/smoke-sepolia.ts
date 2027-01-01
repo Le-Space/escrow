@@ -11,18 +11,26 @@
  *   ESCROW_ADDRESS=0x...         # optional: a deployment other than DEFAULT_ESCROW, the one of 2027-01-01
  *   SMOKE_AMOUNT=1               # optional, in cUSDTMock with up to 6 decimals, default 1
  *   SMOKE_REFUND=1               # optional, full run: also lock with a 90 s deadline and refund
+ *   SMOKE_DISPUTE=1              # optional, full run: also two disputes, decided each way, and one left open
+ *   SMOKE_CLAIM=0x...            # optional, full run: only the claim on the dispute left open, 7 days later
  *   SMOKE_DEBUG=1                # optional: SDK diagnostics, and @fhevm/sdk's own trace of each relayer request
  *
  * The dry run checks the chain, the escrow and its token, encrypts SMOKE_AMOUNT for (escrow, a random
  * address) through the relayer, simulates the lock that input makes (eth_call), public-decrypts an amount
  * cUSDTMock published for decryption, and prints the plan of the full run.
  *
- * Every lock names no auditor and no mediator (the zero address), the default planned for the app's lock
- * form; escrowOf must say so. The ways out of a dispute (contest, resolve, claim) are run by the Hardhat tests
- * and the mainnet fork run, not here: they need a mediator with gas and days of waiting.
+ * The locks of the basic run name no auditor and no mediator (the zero address), the default planned for the
+ * app's lock form; escrowOf must say so. SMOKE_DISPUTE=1 adds three locks with a mediator and 7 days for it
+ * to decide. The beneficiary contests the first two, and the mediator decides one for the beneficiary and one
+ * for the creator. The third pays the creator itself, under a mediator that is a random address nobody holds
+ * the key to: the creator contests it, the mediator stays silent, and SMOKE_CLAIM=<todoRef> claims it in a
+ * second run once the 7 days are over, with DEPLOYER_PRIVATE_KEY alone. The refusals (a refund while
+ * contested, a claim too early, a decision too late) are left to the Hardhat tests and the mainnet fork run.
  *
- * The full run's beneficiary is a wallet made in memory for the run. It only signs decryption requests, so
- * it needs no ETH. Its key is never printed and is gone when the run ends, with what it received.
+ * The full run's beneficiary is a wallet made in memory for the run. Without SMOKE_DISPUTE it only signs
+ * decryption requests, so it needs no ETH. With it, the beneficiary contests and a mediator made in memory
+ * decides, so the creator first sends each of them a little ETH for the gas. Their keys are never printed
+ * and are gone when the run ends, with what they received and the ETH they did not spend.
  *
  * Every relayer call (encrypt, decrypt) gets 3 attempts, 10 s and 30 s apart, and every failure is logged
  * with the SDK's own message: that is the part of Sepolia that has been flaky. Transactions are not
@@ -54,10 +62,11 @@ import {
   Wallet,
   ZeroAddress,
   ZeroHash,
-  type ContractTransactionReceipt,
-  type ContractTransactionResponse,
+  type BaseWallet,
   type ErrorDescription,
   type Signer,
+  type TransactionReceipt,
+  type TransactionResponse,
 } from "ethers";
 import { network } from "hardhat";
 
@@ -85,11 +94,20 @@ const CONFIRMATIONS_BEFORE_DECRYPT = 2;
 const TX_TIMEOUT_MS = 10 * 60_000;
 
 const OPERATOR_SECONDS = 60 * 60;
+// SMOKE_DISPUTE adds three locks and their steps, which the operator approval must outlast.
+const DISPUTE_OPERATOR_SECONDS = 2 * 60 * 60;
 const LOCK_SECONDS = 24 * 60 * 60;
 const REFUND_LOCK_SECONDS = 90;
 const REFUND_WAIT_LIMIT_MS = 5 * 60_000;
+// The shortest period the escrow accepts (MIN_MEDIATOR_PERIOD), so that the claim can follow soonest.
+const MEDIATOR_PERIOD = 7 * 24 * 60 * 60;
+// The ETH the creator sends the beneficiary and the mediator covers their planned gas this many times at the
+// maxFeePerGas of the moment: the node refuses a transaction whose sender cannot pay its gas limit at its fee cap.
+const DISPUTE_FUNDING_MARGIN = 3n;
 // More than any euint64 balance can hold, so the lock must move an encrypted 0.
 const MAX_UINT64 = 2n ** 64n - 1n;
+// What the creator locks in the most steps of one run: the basic lock, the refund and three dispute locks.
+const MAX_LOCKS = 5n;
 
 // Where the dry run looks for an amount cUSDTMock made publicly decryptable (an unwrap request).
 const UNWRAP_SEARCH_BLOCKS = 5_000;
@@ -107,6 +125,14 @@ const GAS = {
   lock: 1_781_000n,
   release: 1_147_000n,
   refund: 1_039_000n,
+  // Not yet measured on Sepolia: the mainnet fork run's gas under the old rules (a contest 37,723, a decision
+  // or a claim 418,585 to 421,221) times 2.8, about what the release grew by under Glamsterdam, rounded up.
+  contest: 110_000n,
+  resolve: 1_200_000n,
+  claim: 1_200_000n,
+  // ETH sent to an address that holds nothing yet, which creates its account: estimated, 21,000 plus the new
+  // account under EIP-8037.
+  fund: 200_000n,
 };
 
 // ConfidentialTodoEscrow.Status
@@ -161,6 +187,7 @@ type Context = {
   rpcUrl: string;
   debug: boolean;
   refund: boolean;
+  dispute: boolean;
   runLabel: string;
   escrowAddress: string;
   escrow: ConfidentialTodoEscrow;
@@ -183,6 +210,10 @@ type Row = { step: string; outcome: "ok" | "FAIL" | "skip"; ms?: number; attempt
 
 const rows: Row[] = [];
 const secrets = new Set<string>();
+// Gas used, by transaction hash, for the table at the end.
+const gasUsed = new Map<string, bigint>();
+// Printed after the table: what to run next.
+const nextSteps: string[] = [];
 let spentWei = 0n;
 let mined = 0;
 let unexpectedErrors = 0;
@@ -324,10 +355,10 @@ async function relayer<T>(slot: SdkSlot, call: (sdk: ZamaSDK) => Promise<T>): Pr
 
 /** Sends a transaction and waits for it; counts what it cost even if it reverted. */
 async function transact(
-  send: () => Promise<ContractTransactionResponse>,
+  send: () => Promise<TransactionResponse>,
   confirmations = 1,
-): Promise<{ receipt: ContractTransactionReceipt; tx: string }> {
-  let response: ContractTransactionResponse;
+): Promise<{ receipt: TransactionReceipt; tx: string }> {
+  let response: TransactionResponse;
   try {
     response = await send();
   } catch (error) {
@@ -341,12 +372,14 @@ async function transact(
     if (!receipt) throw new Error("the RPC returned no receipt");
     spentWei += receipt.fee;
     mined += 1;
+    gasUsed.set(response.hash, receipt.gasUsed);
     return { receipt, tx: response.hash };
   } catch (error) {
-    const receipt = (error as { receipt?: { fee: bigint } | null }).receipt;
+    const receipt = (error as { receipt?: { fee: bigint; gasUsed: bigint } | null }).receipt;
     if (receipt) {
       spentWei += receipt.fee;
       mined += 1;
+      gasUsed.set(response.hash, receipt.gasUsed);
     }
     throw new StepFailure(
       `${receipt ? "reverted" : "not confirmed"}: ${revertReason(error)}`,
@@ -394,7 +427,11 @@ function revertReason(error: unknown): string {
   if (parsed) return formatError(parsed);
   const { shortMessage, message } = (error ?? {}) as { shortMessage?: string; message?: string };
   const data = revertData(error);
-  return `${shortMessage ?? message ?? String(error)}${data ? ` (revert data ${data})` : ""}`;
+  if (data) return `${shortMessage ?? message ?? String(error)} (revert data ${data})`;
+  // ethers reports an RPC that failed during eth_estimateGas as "missing revert data"; say what the RPC said.
+  const rpc = (error as { info?: { error?: { message?: unknown } } } | undefined)?.info?.error?.message;
+  const said = typeof rpc === "string" && rpc !== shortMessage ? ` (the RPC said: ${rpc})` : "";
+  return `${shortMessage ?? message ?? String(error)}${said}`;
 }
 
 function hex(value: string): `0x${string}` {
@@ -432,8 +469,8 @@ function underlyingTokens(ctx: Context, amount: bigint): string {
 
 function hasEvent(
   ctx: Context,
-  receipt: ContractTransactionReceipt,
-  name: "Locked" | "Released" | "Refunded",
+  receipt: TransactionReceipt,
+  name: "Locked" | "Released" | "Refunded" | "Contested" | "Resolved",
 ): boolean {
   return receipt.logs.some((entry) => {
     if (getAddress(entry.address) !== ctx.escrowAddress) return false;
@@ -445,11 +482,31 @@ function hasEvent(
   });
 }
 
-function plannedGas(refund: boolean, funding: boolean): bigint {
+/** Gas of every transaction the run sends, whoever pays it. */
+function plannedGas(refund: boolean, dispute: boolean, funding: boolean): bigint {
   let gas = GAS.setOperator + 2n * GAS.lock + GAS.release;
   if (funding) gas += GAS.mint + GAS.approve + GAS.wrap;
   if (refund) gas += GAS.lock + GAS.refund;
+  if (dispute) gas += 2n * GAS.fund + 3n * GAS.lock + 3n * GAS.contest + 2n * GAS.resolve;
   return gas;
+}
+
+function plannedTransactions(refund: boolean, dispute: boolean, funding: boolean): number {
+  // setOperator, two locks and the release; mint, approve and wrap; a lock and the refund; two ETH transfers,
+  // three locks, three contests and two decisions.
+  return 4 + (funding ? 3 : 0) + (refund ? 2 : 0) + (dispute ? 10 : 0);
+}
+
+/** The ETH the creator sends for the beneficiary's two contests and the mediator's two decisions. */
+function disputeFunding(maxFeePerGas: bigint): { beneficiary: bigint; mediator: bigint } {
+  return {
+    beneficiary: 2n * GAS.contest * maxFeePerGas * DISPUTE_FUNDING_MARGIN,
+    mediator: 2n * GAS.resolve * maxFeePerGas * DISPUTE_FUNDING_MARGIN,
+  };
+}
+
+function lockCount(ctx: Context): bigint {
+  return 1n + (ctx.refund ? 1n : 0n) + (ctx.dispute ? 3n : 0n);
 }
 
 function millionGas(gas: bigint): string {
@@ -540,6 +597,9 @@ async function decryptBalance(ctx: Context, slot: SdkSlot, holder: string): Prom
 
 // ----- Steps shared by the full run ----------------------------------------------------------------------
 
+/** A mediator named at lock and the seconds it has to decide, counted from the contest. */
+type Mediation = { address: string; period: number };
+
 async function expectEscrow(
   ctx: Context,
   creator: string,
@@ -547,6 +607,7 @@ async function expectEscrow(
   status: StatusName,
   beneficiary: string,
   which?: string,
+  mediation?: Mediation,
 ): Promise<string | undefined> {
   return step(`escrowOf: ${status}${which ? ` (${which})` : ""}`, async () => {
     const escrow = await ctx.escrow.escrowOf(creator, ref);
@@ -558,10 +619,48 @@ async function expectEscrow(
     if (escrow.auditor !== ZeroAddress) {
       throw new Error(`the escrow names ${escrow.auditor} as its auditor, not nobody`);
     }
-    if (escrow.mediator !== ZeroAddress || escrow.mediatorPeriod !== 0n) {
-      throw new Error(`the escrow names ${escrow.mediator} as its mediator, not nobody`);
+    if (!mediation) {
+      if (escrow.mediator !== ZeroAddress || escrow.mediatorPeriod !== 0n) {
+        throw new Error(`the escrow names ${escrow.mediator} as its mediator, not nobody`);
+      }
+    } else if (
+      getAddress(escrow.mediator) !== getAddress(mediation.address) ||
+      escrow.mediatorPeriod !== BigInt(mediation.period)
+    ) {
+      throw new Error(
+        `the escrow names ${escrow.mediator} with ${escrow.mediatorPeriod} s to decide, ` +
+          `not ${mediation.address} with ${mediation.period} s`,
+      );
     }
-    return { value: escrow.amount, detail: `amount handle ${escrow.amount}` };
+    if (status === "Contested" && escrow.decideBy === 0n) throw new Error("the escrow is contested without decideBy");
+    const detail = [`amount handle ${escrow.amount}`];
+    if (escrow.decideBy !== 0n) detail.push(`the mediator may decide until ${iso(escrow.decideBy)}`);
+    return { value: escrow.amount, detail };
+  });
+}
+
+/** Decrypts `holder`'s balance and expects it `rise` above `before`. */
+async function expectBalanceRise(
+  ctx: Context,
+  name: string,
+  slot: SdkSlot,
+  holder: string,
+  before: bigint | undefined,
+  rise: bigint,
+) {
+  if (before === undefined) {
+    skip(name, "the balance before is unknown");
+    return;
+  }
+  await step(name, async () => {
+    const after = await decryptBalance(ctx, slot, holder);
+    if (after.value - before !== rise) {
+      throw new StepFailure(
+        `the balance went from ${tokens(ctx, before)} to ${tokens(ctx, after.value)}, not up by ${tokens(ctx, rise)}`,
+        after.attempts,
+      );
+    }
+    return { ...after, detail: `${tokens(ctx, before)} before, ${tokens(ctx, after.value)} after` };
   });
 }
 
@@ -582,7 +681,7 @@ async function expectDecrypted(
   });
 }
 
-/** Encrypts `amount` for (escrow, creator) and locks it under a fresh todoRef. */
+/** Encrypts `amount` for (escrow, creator) and locks it under a fresh todoRef, with no auditor. */
 async function lock(
   ctx: Context,
   slot: SdkSlot,
@@ -591,6 +690,7 @@ async function lock(
   names: { encrypt: string; lock: string },
   amount: bigint,
   duration: number,
+  mediation?: Mediation,
 ): Promise<{ ref: string; deadline: number } | undefined> {
   const input = await step(names.encrypt, async () => {
     const { value, attempts } = await encrypt(ctx, slot, amount, creator.address);
@@ -613,13 +713,59 @@ async function lock(
           input.inputProof,
           deadline,
           ZeroAddress,
-          ZeroAddress,
-          0,
+          mediation?.address ?? ZeroAddress,
+          mediation?.period ?? 0,
         ),
       CONFIRMATIONS_BEFORE_DECRYPT,
     );
     if (!hasEvent(ctx, receipt, "Locked")) throw new StepFailure("the receipt has no Locked event", undefined, tx);
-    return { value: { ref, deadline }, tx, detail: [`todoRef ${ref}`, `deadline ${iso(deadline)}`] };
+    const detail = [`todoRef ${ref}`, `deadline ${iso(deadline)}`];
+    if (mediation) detail.push(`mediator ${mediation.address}, ${mediation.period / 86_400} days to decide`);
+    return { value: { ref, deadline }, tx, detail };
+  });
+}
+
+/** ETH from the creator to an account made for the run, which pays its gas with it. */
+async function sendEth(ctx: Context, creator: Wallet, to: string, value: bigint, name: string) {
+  return step(name, async () => {
+    const { tx } = await transact(() => creator.sendTransaction({ to, value }));
+    return { value: true, tx, detail: `${formatEther(value)} ETH to ${to}` };
+  });
+}
+
+/** `by` contests `creator`'s escrow under `ref`; returns the escrow's decideBy. */
+async function contest(ctx: Context, by: BaseWallet, creator: string, ref: string, which: string) {
+  return step(`contest (${which})`, async () => {
+    const { receipt, tx } = await transact(() => ctx.escrow.connect(by).contest(creator, ref));
+    if (!hasEvent(ctx, receipt, "Contested")) {
+      throw new StepFailure("the receipt has no Contested event", undefined, tx);
+    }
+    const [escrow, block] = await Promise.all([
+      ctx.escrow.escrowOf(creator, ref, { blockTag: receipt.blockNumber }),
+      ctx.provider.getBlock(receipt.blockNumber),
+    ]);
+    if (!block) throw new StepFailure(`the RPC returned no block ${receipt.blockNumber}`, undefined, tx);
+    const expected = BigInt(block.timestamp + MEDIATOR_PERIOD);
+    if (escrow.decideBy !== expected) {
+      throw new StepFailure(`decideBy is ${escrow.decideBy}, not the contest's block time + 7 days`, undefined, tx);
+    }
+    return { value: escrow.decideBy, tx, detail: `by ${by.address}; the mediator may decide until ${iso(expected)}` };
+  });
+}
+
+/** The mediator decides `creator`'s contested escrow under `ref`. */
+async function resolve(ctx: Context, mediator: BaseWallet, creator: string, ref: string, toBeneficiary: boolean) {
+  const paid = toBeneficiary ? "Released" : "Refunded";
+  return step(`resolve for the ${toBeneficiary ? "beneficiary" : "creator"}`, async () => {
+    const escrow = ctx.escrow.connect(mediator);
+    const { receipt, tx } = await transact(
+      () => escrow.resolve(creator, ref, toBeneficiary),
+      CONFIRMATIONS_BEFORE_DECRYPT,
+    );
+    if (!hasEvent(ctx, receipt, "Resolved") || !hasEvent(ctx, receipt, paid)) {
+      throw new StepFailure(`the receipt lacks the Resolved or the ${paid} event`, undefined, tx);
+    }
+    return { value: true, tx };
   });
 }
 
@@ -763,15 +909,21 @@ async function dryRun(ctx: Context) {
 
   const gasPrice = (await ctx.provider.getFeeData()).gasPrice ?? 0n;
   const amount = tokens(ctx, ctx.amount);
-  const cheapest = plannedGas(ctx.refund, false);
-  const dearest = plannedGas(ctx.refund, true);
+  const locks = lockCount(ctx);
+  const cheapest = plannedGas(ctx.refund, ctx.dispute, false);
+  const dearest = plannedGas(ctx.refund, ctx.dispute, true);
   const eth = (gas: bigint) => Number(formatEther(gas * gasPrice)).toFixed(4);
+  const operatorHours = (ctx.dispute ? DISPUTE_OPERATOR_SECONDS : OPERATOR_SECONDS) / 3600;
+  const few = plannedTransactions(ctx.refund, ctx.dispute, false);
+  const many = plannedTransactions(ctx.refund, ctx.dispute, true);
+  const gwei = Number(formatUnits(gasPrice, "gwei")).toFixed(2);
+  const leftovers = ctx.dispute ? ", and the ETH the beneficiary and the mediator do not spend with them" : "";
   log(`
 Plan of the full run, npm run smoke:sepolia
   creator      the DEPLOYER_PRIVATE_KEY account, which pays the gas (this dry run did not read the key)
-  beneficiary  a wallet made in memory: signs decryption requests only, needs no ETH, key never printed
-  1 fund       decrypt the creator's ${ctx.symbol}; below ${ctx.refund ? `2 x ${amount}` : amount}: mint ${ctx.underlyingSymbol}, approve, wrap
-  2 operator   setOperator(escrow, now + 1 h)
+  beneficiary  a wallet made in memory, key never printed: signs decryption requests${ctx.dispute ? " and contests" : ", needs no ETH"}
+  1 fund       decrypt the creator's ${ctx.symbol}; below ${locks > 1n ? `${locks} x ${amount}` : amount}: mint ${ctx.underlyingSymbol}, approve, wrap
+  2 operator   setOperator(escrow, now + ${operatorHours} h)
   3 lock       encrypt ${amount} for (escrow, creator), lock it under a fresh todoRef until now + 1 day,
                no auditor, no mediator
   4 check      escrowOf shows Locked, no auditor, no mediator; the amount decrypts to ${amount} for the creator
@@ -779,9 +931,15 @@ Plan of the full run, npm run smoke:sepolia
   5 shortfall  lock ${tokens(ctx, MAX_UINT64)} under a second todoRef: it goes through and decrypts to 0
   6 release    release the first lock; escrowOf shows Released; the beneficiary's balance decrypts to ${amount}
   7 refund     ${ctx.refund ? "included" : "only with SMOKE_REFUND=1"}: lock with a 90 s deadline, wait, refund; the creator's balance rises by ${amount}
-  cost         ${ctx.refund ? "6" : "4"} transactions, ${ctx.refund ? "9" : "7"} if step 1 wraps: about ${millionGas(cheapest)} to ${millionGas(dearest)} M gas,
-               ${eth(cheapest)} to ${eth(dearest)} ETH at the current ${Number(formatUnits(gasPrice, "gwei")).toFixed(2)} gwei;
-               the ${amount} each run releases stays with the throwaway beneficiary`);
+  8 dispute    ${ctx.dispute ? "included" : "only with SMOKE_DISPUTE=1"}: send the beneficiary and a mediator made in memory ETH for their gas;
+               twice lock ${amount} with the mediator and 7 days to decide, the beneficiary contests, the mediator
+               decides, once for the beneficiary and once for the creator, whose balance rises by ${amount};
+               a third lock pays the creator, who contests it, under a mediator nobody holds the key to
+  9 claim      after a run with SMOKE_DISPUTE=1, 7 days later: SMOKE_CLAIM=<todoRef of the third lock>,
+               a run of its own, in which the creator claims it: 1 transaction, about ${millionGas(GAS.claim)} M gas
+  cost         ${few} transactions, ${many} if step 1 wraps: about ${millionGas(cheapest)} to ${millionGas(dearest)} M gas,
+               ${eth(cheapest)} to ${eth(dearest)} ETH at the current ${gwei} gwei;
+               what the beneficiary receives stays with it${leftovers}`);
 }
 
 /** The newest amount the token made publicly decryptable, searched backwards in chunks the RPC accepts. */
@@ -823,18 +981,21 @@ async function findPublishedAmount(ctx: Context): Promise<{ handle: string; bloc
   }
 }
 
-async function fullRun(ctx: Context) {
+function creatorFromEnv(ctx: Context): Wallet {
   const key = process.env.DEPLOYER_PRIVATE_KEY?.trim();
   if (!key) {
     throw new Error("The full run needs DEPLOYER_PRIVATE_KEY. The dry run needs no key: npm run smoke:sepolia:dry");
   }
   keepSecret(key);
-  let creator: Wallet;
   try {
-    creator = new Wallet(key.startsWith("0x") ? key : `0x${key}`, ctx.provider);
+    return new Wallet(key.startsWith("0x") ? key : `0x${key}`, ctx.provider);
   } catch {
     throw new Error("DEPLOYER_PRIVATE_KEY is not a valid private key.");
   }
+}
+
+async function fullRun(ctx: Context) {
+  const creator = creatorFromEnv(ctx);
   const beneficiary = Wallet.createRandom(ctx.provider);
   keepSecret(beneficiary.privateKey);
   keepSecret(beneficiary.mnemonic?.phrase);
@@ -850,7 +1011,11 @@ async function fullRun(ctx: Context) {
       ctx.provider.getFeeData(),
     ]);
     if (creatorBlocked || beneficiaryBlocked) throw new Error(`${ctx.symbol} blocks the creator or the beneficiary`);
-    const estimate = plannedGas(ctx.refund, true) * (fees.gasPrice ?? 0n);
+    let estimate = plannedGas(ctx.refund, ctx.dispute, true) * (fees.gasPrice ?? 0n);
+    if (ctx.dispute) {
+      const funding = disputeFunding(fees.maxFeePerGas ?? fees.gasPrice ?? 0n);
+      estimate += funding.beneficiary + funding.mediator;
+    }
     if (startBalance < estimate) {
       throw new Error(
         `the creator holds ${formatEther(startBalance)} ETH, and the run may cost about ${formatEther(estimate)} ETH`,
@@ -867,7 +1032,7 @@ async function fullRun(ctx: Context) {
   if (!ready) return;
 
   // 1. Fund the creator in the confidential token if needed.
-  const required = ctx.amount * (ctx.refund ? 2n : 1n);
+  const required = ctx.amount * lockCount(ctx);
   const balance = await step(`decrypt creator's ${ctx.symbol} balance`, () =>
     decryptBalance(ctx, creatorSdk, creator.address),
   );
@@ -878,8 +1043,9 @@ async function fullRun(ctx: Context) {
   }
 
   // 2. Make the escrow an operator of the creator's balance.
-  await step("setOperator(escrow, now + 1 h)", async () => {
-    const until = (await latestTimestamp(ctx)) + OPERATOR_SECONDS;
+  const operatorSeconds = ctx.dispute ? DISPUTE_OPERATOR_SECONDS : OPERATOR_SECONDS;
+  await step(`setOperator(escrow, now + ${operatorSeconds / 3600} h)`, async () => {
+    const until = (await latestTimestamp(ctx)) + operatorSeconds;
     const token = new Contract(ctx.tokenAddress, TOKEN_ABI, creator);
     const { receipt, tx } = await transact(() => token.setOperator(ctx.escrowAddress, until));
     const operator: boolean = await ctx.token.isOperator(creator.address, ctx.escrowAddress, {
@@ -1032,8 +1198,207 @@ async function fullRun(ctx: Context) {
     }
   }
 
+  // 8. Optionally, two disputes decided each way, and a third left to the mediator's silence.
+  if (!ctx.dispute) {
+    skip("dispute", "set SMOKE_DISPUTE=1 to include it");
+  } else {
+    await disputes(ctx, creator, creatorSdk, beneficiary, beneficiarySdk);
+  }
+
   creatorSdk.reset();
   beneficiarySdk.reset();
+  const endBalance = await ctx.provider.getBalance(creator.address);
+  balanceLine = `the creator went from ${formatEther(startBalance)} to ${formatEther(endBalance)} ETH`;
+}
+
+async function disputes(
+  ctx: Context,
+  creator: Wallet,
+  creatorSdk: SdkSlot,
+  beneficiary: BaseWallet,
+  beneficiarySdk: SdkSlot,
+) {
+  const mediator = Wallet.createRandom(ctx.provider);
+  keepSecret(mediator.privateKey);
+  keepSecret(mediator.mnemonic?.phrase);
+  const mediation: Mediation = { address: mediator.address, period: MEDIATOR_PERIOD };
+  const amount = tokens(ctx, ctx.amount);
+
+  // The beneficiary contests twice and the mediator decides twice, each with ETH from the creator.
+  const fees = await ctx.provider.getFeeData();
+  const funding = disputeFunding(fees.maxFeePerGas ?? fees.gasPrice ?? 0n);
+  const beneficiaryFunded = await sendEth(
+    ctx,
+    creator,
+    beneficiary.address,
+    funding.beneficiary,
+    "send the beneficiary ETH for two contests",
+  );
+  const mediatorFunded = await sendEth(
+    ctx,
+    creator,
+    mediator.address,
+    funding.mediator,
+    "send the mediator, made for this run, ETH for two decisions",
+  );
+
+  for (const toBeneficiary of [true, false]) {
+    const which = toBeneficiary ? "for the beneficiary" : "for the creator";
+    const payee = toBeneficiary
+      ? { slot: beneficiarySdk, address: beneficiary.address, name: "beneficiary's" }
+      : { slot: creatorSdk, address: creator.address, name: "creator's" };
+    const locked = await lock(
+      ctx,
+      creatorSdk,
+      creator,
+      beneficiary.address,
+      { encrypt: `encrypt ${amount} (dispute ${which})`, lock: `lock ${amount} with a mediator (dispute ${which})` },
+      ctx.amount,
+      LOCK_SECONDS,
+      mediation,
+    );
+    if (!locked) {
+      skip(`dispute ${which}`, "there is no lock to contest");
+      continue;
+    }
+    await expectEscrow(ctx, creator.address, locked.ref, "Locked", beneficiary.address, `dispute ${which}`, mediation);
+    if (!beneficiaryFunded) {
+      skip(`dispute ${which}`, "the beneficiary has no ETH to contest with");
+      continue;
+    }
+    const decideBy = await contest(ctx, beneficiary, creator.address, locked.ref, `dispute ${which}`);
+    if (decideBy === undefined) {
+      skip(`resolve ${which}`, "the escrow is not contested");
+      continue;
+    }
+    await expectEscrow(
+      ctx,
+      creator.address,
+      locked.ref,
+      "Contested",
+      beneficiary.address,
+      `dispute ${which}`,
+      mediation,
+    );
+    if (!mediatorFunded) {
+      skip(`resolve ${which}`, "the mediator has no ETH to decide with");
+      continue;
+    }
+    const before = await step(`decrypt ${payee.name} balance before the decision`, () =>
+      decryptBalance(ctx, payee.slot, payee.address),
+    );
+    const resolved = await resolve(ctx, mediator, creator.address, locked.ref, toBeneficiary);
+    if (!resolved) {
+      skip(`decrypt ${payee.name} balance after the decision`, "the mediator did not decide");
+      continue;
+    }
+    await expectEscrow(
+      ctx,
+      creator.address,
+      locked.ref,
+      toBeneficiary ? "Released" : "Refunded",
+      beneficiary.address,
+      `dispute ${which}`,
+      mediation,
+    );
+    await expectBalanceRise(
+      ctx,
+      `decrypt ${payee.name} balance after the decision`,
+      payee.slot,
+      payee.address,
+      before,
+      ctx.amount,
+    );
+  }
+
+  // The third lock pays the creator itself, so that the claim needs no key but the creator's, and its mediator
+  // is an address nobody holds the key to, so that it stays silent. The claim can follow in 7 days.
+  const silent: Mediation = { address: randomAddress(), period: MEDIATOR_PERIOD };
+  const which = "left to a silent mediator";
+  const open = await lock(
+    ctx,
+    creatorSdk,
+    creator,
+    creator.address,
+    { encrypt: `encrypt ${amount} (${which})`, lock: `lock ${amount} for the creator itself (${which})` },
+    ctx.amount,
+    LOCK_SECONDS,
+    silent,
+  );
+  if (!open) {
+    skip(`contest (${which})`, "there is no lock to contest");
+    return;
+  }
+  await expectEscrow(ctx, creator.address, open.ref, "Locked", creator.address, which, silent);
+  const decideBy = await contest(ctx, creator, creator.address, open.ref, which);
+  if (decideBy !== undefined) {
+    await expectEscrow(ctx, creator.address, open.ref, "Contested", creator.address, which, silent);
+    nextSteps.push(
+      `The claim can follow from ${iso(decideBy + 1n)}, with the same ESCROW_ADDRESS:`,
+      `  SMOKE_CLAIM=${open.ref} npm run smoke:sepolia`,
+    );
+  }
+}
+
+/** The second run of SMOKE_DISPUTE: the creator claims the lock it left to a silent mediator. */
+async function claimRun(ctx: Context, ref: string) {
+  const creator = creatorFromEnv(ctx);
+  const creatorSdk = sdkSlot(ctx, creator);
+  const startBalance = await ctx.provider.getBalance(creator.address);
+
+  const open = await step("escrowOf: Contested, the mediator's time over", async () => {
+    const escrow = await ctx.escrow.escrowOf(creator.address, ref);
+    const status = STATUS[Number(escrow.status)] ?? `status ${escrow.status}`;
+    if (status !== "Contested") throw new Error(`escrowOf(${creator.address}, ${ref}) says ${status}, not Contested`);
+    if (getAddress(escrow.beneficiary) !== creator.address) {
+      throw new Error(`only its beneficiary ${escrow.beneficiary} can claim it, not ${creator.address}`);
+    }
+    const now = await latestTimestamp(ctx);
+    if (BigInt(now) <= escrow.decideBy) {
+      throw new Error(`the mediator may decide until ${iso(escrow.decideBy)}; claim after that`);
+    }
+    return {
+      value: {
+        handle: escrow.amount,
+        mediation: { address: escrow.mediator, period: Number(escrow.mediatorPeriod) },
+      },
+      detail: [`mediator ${escrow.mediator}, silent until ${iso(escrow.decideBy)}`, `amount handle ${escrow.amount}`],
+    };
+  });
+  if (!open) return;
+
+  const locked = await step("decrypt the locked amount as creator", async () => {
+    const { value, attempts } = await userDecrypt(creatorSdk, open.handle, ctx.escrowAddress);
+    return { value, attempts, detail: tokens(ctx, value) };
+  });
+  const before = await step("decrypt creator's balance before the claim", () =>
+    decryptBalance(ctx, creatorSdk, creator.address),
+  );
+  const claimed = await step("claim", async () => {
+    const escrow = ctx.escrow.connect(creator);
+    const { receipt, tx } = await transact(() => escrow.claim(creator.address, ref), CONFIRMATIONS_BEFORE_DECRYPT);
+    if (!hasEvent(ctx, receipt, "Released")) throw new StepFailure("the receipt has no Released event", undefined, tx);
+    return { value: true, tx };
+  });
+  if (claimed) {
+    await expectEscrow(ctx, creator.address, ref, "Released", creator.address, "claimed", open.mediation);
+    if (locked === undefined) {
+      skip("decrypt creator's balance after the claim", "the locked amount is unknown");
+    } else {
+      await expectBalanceRise(
+        ctx,
+        "decrypt creator's balance after the claim",
+        creatorSdk,
+        creator.address,
+        before,
+        locked,
+      );
+    }
+  } else {
+    skip("decrypt creator's balance after the claim", "nothing was claimed");
+  }
+
+  creatorSdk.reset();
   const endBalance = await ctx.provider.getBalance(creator.address);
   balanceLine = `the creator went from ${formatEther(startBalance)} to ${formatEther(endBalance)} ETH`;
 }
@@ -1069,8 +1434,16 @@ function amountFromEnv(decimals: number): bigint {
   } catch {
     throw new Error(`SMOKE_AMOUNT must be a token amount with at most ${decimals} decimals, not "${raw}".`);
   }
-  if (amount <= 0n || amount * 2n > MAX_UINT64) throw new Error(`SMOKE_AMOUNT is out of range: ${raw}`);
+  if (amount <= 0n || amount * MAX_LOCKS > MAX_UINT64) throw new Error(`SMOKE_AMOUNT is out of range: ${raw}`);
   return amount;
+}
+
+/** SMOKE_CLAIM: the todoRef of the lock a SMOKE_DISPUTE run left to a silent mediator. */
+function claimRefFromEnv(): string | undefined {
+  const raw = process.env.SMOKE_CLAIM?.trim();
+  if (!raw) return undefined;
+  if (!/^0x[0-9a-fA-F]{64}$/.test(raw)) throw new Error(`SMOKE_CLAIM must be a todoRef, 0x and 64 hex digits: ${raw}`);
+  return raw;
 }
 
 function packageVersion(name: string, from?: string): string {
@@ -1088,6 +1461,11 @@ async function main() {
   if (network.name !== "sepolia") {
     throw new Error(`Refusing to run on "${network.name}". Run: npm run smoke:sepolia:dry`);
   }
+  const claimRef = claimRefFromEnv();
+  if (claimRef && mode !== "full") throw new Error("SMOKE_CLAIM sends the claim: run it with npm run smoke:sepolia");
+  if (claimRef && (flag("SMOKE_REFUND") || flag("SMOKE_DISPUTE"))) {
+    throw new Error("SMOKE_CLAIM runs only the claim: leave SMOKE_REFUND and SMOKE_DISPUTE unset.");
+  }
   const rpcUrl = process.env.SEPOLIA_RPC_URL?.trim();
   if (!rpcUrl) throw new Error("SEPOLIA_RPC_URL is required.");
   keepSecret(rpcUrl);
@@ -1097,7 +1475,9 @@ async function main() {
   log(
     mode === "dry"
       ? "ConfidentialTodoEscrow smoke test, dry run: signs nothing, sends nothing"
-      : "ConfidentialTodoEscrow smoke test, full run: sends transactions from DEPLOYER_PRIVATE_KEY",
+      : claimRef
+        ? `ConfidentialTodoEscrow smoke test, claim of ${claimRef}: sends it from DEPLOYER_PRIVATE_KEY`
+        : "ConfidentialTodoEscrow smoke test, full run: sends transactions from DEPLOYER_PRIVATE_KEY",
   );
   log(
     `@zama-fhe/sdk ${packageVersion("@zama-fhe/sdk")} (@fhevm/sdk ${packageVersion("@fhevm/sdk", "@zama-fhe/sdk")}), ` +
@@ -1171,12 +1551,15 @@ async function main() {
     rpcUrl,
     debug: flag("SMOKE_DEBUG"),
     refund: flag("SMOKE_REFUND"),
+    dispute: flag("SMOKE_DISPUTE"),
     runLabel: `smoke-${Math.floor(Date.now() / 1000)}`,
     escrowAddress,
     amount: amountFromEnv(found.decimals),
   };
   if (mode === "dry") {
     await dryRun(ctx);
+  } else if (claimRef) {
+    await claimRun(ctx, claimRef);
   } else {
     await fullRun(ctx);
   }
@@ -1185,20 +1568,24 @@ async function main() {
 function summary(stopped: boolean): number {
   if (rows.length > 0) {
     const width = Math.max(4, ...rows.map((row) => row.step.length));
-    log(`\n${"step".padEnd(width)}  result      time  attempts  transaction`);
+    log(`\n${"step".padEnd(width)}  result      time  attempts        gas  transaction`);
     for (const row of rows) {
       const time = row.ms === undefined ? "" : seconds(row.ms);
       const attempts = row.attempts === undefined ? "" : `${row.attempts}/${RELAYER_ATTEMPTS}`;
+      const used = row.tx ? gasUsed.get(row.tx) : undefined;
+      const gas = used === undefined ? "" : used.toLocaleString("en-US");
       const tx = row.tx ? `${ETHERSCAN_TX}${row.tx}` : "";
-      log(
-        `${row.step.padEnd(width)}  ${row.outcome.padEnd(6)}  ${time.padStart(8)}  ${attempts.padEnd(8)}  ${tx}`.trimEnd(),
-      );
+      const line =
+        `${row.step.padEnd(width)}  ${row.outcome.padEnd(6)}  ${time.padStart(8)}  ${attempts.padEnd(8)}  ` +
+        `${gas.padStart(9)}  ${tx}`;
+      log(line.trimEnd());
     }
   }
   if (mined > 0 || balanceLine) {
     const count = `${mined} transaction${mined === 1 ? "" : "s"}`;
     log(`\nspent ${formatEther(spentWei)} ETH in ${count}${balanceLine ? `; ${balanceLine}` : ""}`);
   }
+  if (nextSteps.length > 0) log(`\n${nextSteps.join("\n")}`);
   const failed = rows.filter((row) => row.outcome === "FAIL").length;
   const skipped = rows.filter((row) => row.outcome === "skip").length;
   const passed = rows.length - failed - skipped;
