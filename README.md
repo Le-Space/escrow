@@ -279,9 +279,12 @@ also keeps the RPC URL out of its output.
 | Variable | Read by | |
 | --- | --- | --- |
 | `SEPOLIA_RPC_URL` | every Sepolia script | Any Sepolia JSON-RPC endpoint. |
-| `DEPLOYER_PRIVATE_KEY` | `deploy:sepolia`, `smoke:sepolia` | The deployer, and the creator in the full smoke run. |
-| `ESCROW_TOKEN` | `deploy:sepolia` | Optional, defaults to cUSDTMock. |
-| `ETHERSCAN_API_KEY` | `verify:etherscan` | |
+| `MAINNET_RPC_URL` | every mainnet script, `fork:mainnet` | Any mainnet JSON-RPC endpoint. |
+| `DEPLOYER_PRIVATE_KEY` | `deploy:sepolia`, `smoke:sepolia` | The deployer, and the creator in the full smoke run. Never read on mainnet. |
+| `DEPLOYER_ADDRESS` | `deploy:prepare:*` | The Ledger account that sends a [deployment from a Ledger](#deploy-with-a-ledger): an address, not a key. |
+| `DEPLOYER_LEDGER_PATH` | `deploy:prepare:*` | Optional, Ledger Live's first account `m/44'/60'/0'/0/0` by default. |
+| `ESCROW_TOKEN` | `deploy:sepolia`, `deploy:prepare:*`, `check:*` | Optional, defaults to cUSDTMock on Sepolia and cUSDC on mainnet. |
+| `ETHERSCAN_API_KEY` | `verify:etherscan`, `verify:etherscan:*` | |
 
 Per run, on the command line: `ESCROW_ADDRESS` and `ESCROW_DEPLOY_TX` for the verify scripts, and
 `ESCROW_ADDRESS`, `SMOKE_AMOUNT`, `SMOKE_REFUND` and `SMOKE_DEBUG` for the [smoke test](#smoke-test).
@@ -301,10 +304,13 @@ Zama's cUSDTMock, `0x4E7B06D78965594eB5EF5414c357ca21E1554491` (6 decimals, rate
 `0xa7dA08FafDC9097Cc0E7D4f113A61e31d7e8e9b0`, whose `mint` anyone may call, up to 1,000,000 tokens a
 call).
 
+To deploy from a Ledger instead, as on mainnet, see [Deploy with a Ledger](#deploy-with-a-ledger).
+
 ### Record the deployment
 
 Copy what the deployment printed into this table, and the address into `DEFAULT_ESCROW` in
-[`scripts/smoke-sepolia.ts`](scripts/smoke-sepolia.ts).
+[`scripts/smoke-sepolia.ts`](scripts/smoke-sepolia.ts). `ESCROW_ADDRESS=... ESCROW_DEPLOY_TX=... npm run
+check:sepolia` compares the deployment with this directory's build and prints the rows.
 
 | | |
 | --- | --- |
@@ -600,6 +606,70 @@ need a newer `@fhevm/solidity` and SDK:
   cannot replace a mediator.
 - A failed decryption on Sepolia is not necessarily this contract; see
   [Troubleshooting](#troubleshooting).
+
+## Deploy with a Ledger
+
+On mainnet no key comes from a file. A Ledger signs the deployment through Foundry's `cast`; Hardhat
+only prepares it and checks it afterwards. `hardhat.config.ts` gives the `mainnet` network no accounts,
+`DEPLOYER_PRIVATE_KEY` included, so no code from `node_modules` talks to the device. Rehearse on Sepolia
+with the same Ledger account first: the steps are the same with `sepolia` in place of `mainnet`.
+
+The escrow has no owner. The account that deploys it has no power over it afterwards and only pays the
+gas, but its address stays public as the contract's creator, with everything else it has done.
+
+### What you need
+
+- Foundry's `cast` (this was written against 1.6.0-nightly of 2026-03-13) and a Ledger with the
+  Ethereum app, holding the account and its ETH.
+- In `.env` or the shell: `MAINNET_RPC_URL` (or `SEPOLIA_RPC_URL`), `DEPLOYER_ADDRESS`, the Ledger
+  account's address, and `DEPLOYER_LEDGER_PATH` if it is not Ledger Live's first account (Ledger Live's
+  account n is `m/44'/60'/(n-1)'/0/0`). `ETHERSCAN_API_KEY` for the Etherscan verification.
+- Gas. eth_estimateGas is the limit the transaction needs, and it uses less: on Sepolia on 2027-01-01
+  the deployment used 9,943,746 of an estimated 12,028,598. On mainnet the same day, before
+  Glamsterdam, the estimate was 1,763,282, at most 0.00016 ETH at twice that day's base fee of
+  0.045 gwei. Once mainnet runs Glamsterdam (planned for 2027-01-26, not confirmed) it will be about
+  12 M, as on Sepolia: 0.0011 ETH at twice that base fee, 0.024 ETH at twice 1 gwei.
+
+### Steps
+
+1. From a committed tree, `npm ci`, `npm test` and `npm run typecheck`.
+2. `npm run deploy:prepare:mainnet`. [`scripts/prepare-deploy.ts`](scripts/prepare-deploy.ts) signs
+   and sends nothing. It refuses a tree that differs from its commit in what goes into the bytecode,
+   checks that the token and Zama's three host contracts have code, estimates the deployment (which runs
+   the constructor's ERC-165 check), and checks that the account can pay even if the base fee doubles.
+   It writes the creation data to `cache/deploy/mainnet.hex`, prints its keccak256, the address the
+   escrow will get and the `cast` commands for the next two steps.
+3. Turn "Blind signing" on in the Ledger's Ethereum app: the device cannot show what a contract's code
+   does. Run `cast wallet address` as printed; it must show `DEPLOYER_ADDRESS`. Then run `cast send
+   --create` as printed and confirm on the Ledger only a transaction that sends no ETH, with fees near
+   what step 2 printed.
+4. Turn blind signing off again.
+5. With the `contractAddress` and `transactionHash` that `cast` printed, `npm run check:mainnet`.
+   [`scripts/check-deployment.ts`](scripts/check-deployment.ts) reads only. It compares the runtime code
+   with the build outside the token's five immutable slots and the transaction's input with the
+   creation code and the token's address, and checks the transaction, `token()`,
+   `confidentialProtocolId()` (1 on mainnet, 10001 on Sepolia), the Zama config the escrow stored and
+   the mediator's 7 to 90 days. It prints the rows for the record.
+6. `npm run verify:sourcify:mainnet` and `npm run verify:etherscan:mainnet`, as step 2 printed them.
+7. Record the deployment, with the rows from step 5.
+
+Tested on 2027-01-01 without a Ledger: step 2 against Sepolia and mainnet, and step 5 against the
+Sepolia deployment of that day (seven checks ok) and the one of 2026-09-16 (runtime code, mediator
+period and creation code fail, as they should). Steps 2, 3 and 5 also ran on a local copy of Sepolia
+(Foundry's `anvil`), with `cast send --unlocked` from one of its test accounts in place of `--ledger`:
+the escrow arrived at the address step 2 named, and step 5 passed. What the Ledger does in step 3 is
+untested until the rehearsal on Sepolia.
+
+### What this does not cover
+
+- There is no audit.
+- A machine that is not what it seems could hand `cast` other bytes, or replace `cast`. A deployment
+  that sends no ETH cannot move what the account holds: the constructor runs as the new contract, not
+  as the account. It could deploy other code, which step 5 and Sourcify show before the address is
+  used anywhere.
+- The deployment's gas changes with Glamsterdam. Prepare again right before sending.
+- Everything about the deployment is public: the account, the code and, later, every lock's parties,
+  dates and status (see [What stays public](#what-stays-public)).
 
 ## Mainnet fork run
 

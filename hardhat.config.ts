@@ -41,6 +41,15 @@ const config: HardhatUserConfig = {
       url: sepoliaRpcUrl,
       accounts: deployerPrivateKey ? [deployerPrivateKey] : [],
     },
+    // Ethereum mainnet, for the scripts that only read: preparing the deployment, checking it, verifying
+    // the source. It never takes a key, DEPLOYER_PRIVATE_KEY included. The deployment is signed outside
+    // Hardhat, on a Ledger through Foundry's `cast` (see "Deploy with a Ledger" in the README), so no
+    // code from node_modules talks to the device.
+    mainnet: {
+      chainId: 1,
+      url: mainnetRpcUrl,
+      accounts: [],
+    },
   },
   // For `npx hardhat verify`, which verifies neither here (see "Verify the source" in the README):
   // hardhat-verify 2.1.3, its last release for Hardhat 2, calls Sourcify endpoints Sourcify has
