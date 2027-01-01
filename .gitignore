@@ -13,5 +13,8 @@ coverage.json
 pnpm-lock.yaml
 yarn.lock
 
-# Deployment secrets
+# Deployment secrets, and editor swap files, which can hold a copy of .env
 .env
+.env.*
+!.env.example
+*.swp
