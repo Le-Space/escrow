@@ -92,6 +92,10 @@ const RELAYER_ATTEMPT_TIMEOUT_MS = 240_000;
 // view of the chain; in the incident of 2026-08-31 part of it read stale RPC data and fresh handles failed.
 const CONFIRMATIONS_BEFORE_DECRYPT = 2;
 const TX_TIMEOUT_MS = 10 * 60_000;
+// A read that sends nothing is asked again after a failure: on 2027-01-02 the RPC left the latest block
+// unanswered for 5 s once, and the lock waiting for its timestamp was never sent.
+const READ_ATTEMPTS = 3;
+const READ_RETRY_MS = 2_000;
 
 const OPERATOR_SECONDS = 60 * 60;
 // SMOKE_DISPUTE adds three locks and their steps, which the operator approval must outlast.
@@ -115,24 +119,24 @@ const UNWRAP_SEARCH_CHUNK = 500;
 const UNWRAP_MIN_AGE_BLOCKS = 20;
 
 // Gas per transaction, for the plan and the balance check; the run prints what it paid. As mined on Sepolia in
-// the full run of 2027-01-01, under the gas rules Sepolia runs since Glamsterdam (EIP-8037), rounded up. The
-// first lock of a fresh deployment also creates the escrow's balance in the token; later locks take ~106 k less.
+// the runs of 2027-01-01 and 2027-01-02, under the gas rules Sepolia runs since Glamsterdam (EIP-8037), rounded
+// up. The first lock of a fresh deployment also creates the escrow's balance in the token, and a lock with a
+// mediator fills one more slot of the escrow (1,780,477 and 1,784,698); other locks take ~110 k less.
 const GAS = {
   mint: 141_000n,
   approve: 129_000n,
   wrap: 818_000n,
   setOperator: 134_000n,
-  lock: 1_781_000n,
+  lock: 1_785_000n,
   release: 1_147_000n,
   refund: 1_039_000n,
-  // Not yet measured on Sepolia: the mainnet fork run's gas under the old rules (a contest 37,723, a decision
-  // or a claim 418,585 to 421,221) times 2.8, about what the release grew by under Glamsterdam, rounded up.
-  contest: 110_000n,
-  resolve: 1_200_000n,
-  claim: 1_200_000n,
-  // ETH sent to an address that holds nothing yet, which creates its account: estimated, 21,000 plus the new
-  // account under EIP-8037.
-  fund: 200_000n,
+  // The dispute run of 2027-01-02: a contest 46,123, a decision paying into a balance that exists 1,045,798.
+  contest: 47_000n,
+  resolve: 1_046_000n,
+  // Not measured yet: a claim pays out as a decision does.
+  claim: 1_046_000n,
+  // ETH sent to an address that holds nothing yet, which creates its account: 204,600 on 2027-01-02.
+  fund: 205_000n,
 };
 
 // ConfidentialTodoEscrow.Status
@@ -454,9 +458,16 @@ function todoRef(ctx: Context): string {
 }
 
 async function latestTimestamp(ctx: Context): Promise<number> {
-  const block = await ctx.provider.getBlock("latest");
-  if (!block) throw new Error("the RPC returned no latest block");
-  return block.timestamp;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const block = await ctx.provider.getBlock("latest");
+      if (!block) throw new Error("the RPC returned no latest block");
+      return block.timestamp;
+    } catch (error) {
+      if (attempt >= READ_ATTEMPTS) throw error;
+      await sleep(READ_RETRY_MS);
+    }
+  }
 }
 
 function tokens(ctx: Context, amount: bigint): string {
