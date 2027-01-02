@@ -509,6 +509,38 @@ may use each new encrypted value, and a new slot now costs about 111,000 gas ins
 later ones, because it also created the escrow's balance in the token, and the release about 109,000
 more than the refund, because it paid a beneficiary whose balance was still empty.
 
+#### Dispute run of 2027-01-02
+
+With `SMOKE_DISPUTE=1`, against the same deployment and creator: beneficiary
+`0xc1Ec5e5260727194e3ECD99415418845CFd4eE16` and mediator `0x731DE2228D8cA40cC5C7e8c08Eba2Ac55e18FAD7`,
+both made for the run. 40 of 41 steps passed, every relayer step on its first attempt. Steps 1 to 6 used
+within 12 gas of what they used on 2027-01-01, the lock 1,674,032 as the later locks then, except
+`setOperator` at 35,629, which only renewed an approval that existed.
+
+| Step | Transaction | Gas |
+| --- | --- | ---: |
+| ETH to the beneficiary, for two contests | [`0x762e95c5…`](https://sepolia.etherscan.io/tx/0x762e95c510b7e4b164cfadc9bb2adbc6f3d57446e3b9d4c58506ce84a2b88673) | 204,600 |
+| ETH to the mediator, for two decisions | [`0x01ec16f0…`](https://sepolia.etherscan.io/tx/0x01ec16f0144a0a271c7a2edaec8cc78ef62843ca28d2295955482ae204af906c) | 204,600 |
+| lock with the mediator | [`0x18ab7185…`](https://sepolia.etherscan.io/tx/0x18ab71852ada465756655842a60da7c132af3482c254c71671d27e134040bb01) | 1,784,698 |
+| contest, by the beneficiary | [`0x70556fa8…`](https://sepolia.etherscan.io/tx/0x70556fa8049f7b33583b6f17b13e82cbe908f5314201a02bbf30039894f2cb96) | 46,123 |
+| resolve for the beneficiary; its balance decrypts to 2.0, from 1.0 | [`0x449d7e1e…`](https://sepolia.etherscan.io/tx/0x449d7e1ec6efbfb1910ebe32fe1cd89242720ac0856d1407a1e695e5b347e7fe) | 1,045,798 |
+| lock for the creator itself, under a mediator nobody holds the key to | [`0xc022a2d4…`](https://sepolia.etherscan.io/tx/0xc022a2d47e00a42a19b32c2d9b074beafdd452afd335c594c286532e302e4c3d) | 1,674,786 |
+| contest, by the creator | [`0xc11de9de…`](https://sepolia.etherscan.io/tx/0xc11de9decaf913ebf6477c9a18869ef6b8f5715af891b1bf164050fe058550c5) | 46,123 |
+
+The lock of the dispute to be decided for the creator was never sent: reading the latest block for its
+deadline timed out at the RPC after 5 s, so that dispute and its decision are missing. The creator's
+nonces 44 to 46 follow one another without a gap. The script now asks for that block up to three times.
+
+A lock with a mediator costs 110,666 more than one without: the mediator, its period and `decideBy`
+fill one more slot of the escrow, which a lock without a mediator leaves empty. The lock for the creator
+itself fills that slot too, but its creator and beneficiary are one address, so Zama's ACL records one
+permission fewer, and it costs what a lock without a mediator costs. A contest changes only slots that
+exist. The decision paid a beneficiary who held 1.0 already; it cost 7,596 more than the refund of
+2027-01-01, which also paid into a balance that existed. The 14 transactions cost 0.000000412 ETH in
+fees, the contest and the decision included, which the beneficiary and the mediator paid from the ETH
+sent to them. The claim can follow from 2027-01-09T08:41:25Z, with
+`SMOKE_CLAIM=0xa70ce56253e20eb5015eb96055d624ae3dc9436df3226284eb1f581760381993`.
+
 #### Full run of 2026-09-16
 
 Creator and auditor `0xd81Ad65eF9DdBC6Cf1A81FF2EF21B372EFBf4621`, beneficiary
@@ -555,10 +587,11 @@ beneficiary's balance handle is non-zero. The seven transactions used 2,269,800 
   underfunded one), a release 412,902, a wrap 367,250, and mint, approve and `setOperator` 46,600 to
   51,760.
 - `SMOKE_DISPUTE` adds 10 transactions: two ETH transfers, three locks, three contests and two
-  decisions. Their gas under Glamsterdam is not measured yet; the script plans with the fork run's
-  figures under the old rules times 2.8, about what the release grew by: 0.11 M a contest and 1.2 M
-  a decision or a claim, which puts the whole dispute part near 8.5 M. It sends the beneficiary
-  three times the gas of two contests and the mediator three times that of two decisions, at the
+  decisions. As measured on 2027-01-02, an ETH transfer to a new account takes 204,600 gas, a lock
+  with a mediator 1.78 M (the third, for the creator itself, 1.67 M), a contest 46,123 and a decision
+  1.05 M: about 7.9 M for the whole dispute part. The decision for the creator and the claim are not
+  measured yet; the script plans both with the decision's figure. It sends the beneficiary three
+  times the gas of two contests and the mediator three times that of two decisions, at the
   `maxFeePerGas` of the moment.
 - The `SMOKE_AMOUNT` each run releases stays with a beneficiary whose key is gone, and the
   underfunded lock stays `Locked` over an encrypted 0. With `SMOKE_DISPUTE`, the beneficiary also
